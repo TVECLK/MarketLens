@@ -26,6 +26,15 @@ LISTING_URL = "https://www.topjobs.lk/applicant/vacancybyfunctionalarea.jsp?FA=&
 TESSERACT_LANG = "eng+sin+tam"
 POPUP_WAIT_TIMEOUT = 15000
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+# Memory-saving Chromium flags for small containers. Playwright already passes
+# --disable-dev-shm-usage, --no-sandbox and turns off extensions and background
+# work, so these add only what it doesn't. Images stay on: each ad is an image
+# that gets screenshotted for OCR.
+BROWSER_ARGS = [
+    "--disable-gpu",
+    "--aggressive-cache-discard",
+    "--js-flags=--max-old-space-size=512",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +90,7 @@ class TopJobsCrawler(BaseJobCrawler):
 
     async def _extract_complete_jobs_details(self):
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(headless=True, args=BROWSER_ARGS)
             context = await browser.new_context(user_agent=USER_AGENT)
             page = await context.new_page()
 
@@ -125,6 +134,7 @@ class TopJobsCrawler(BaseJobCrawler):
                 )
 
                 for i, job in enumerate(jobs):
+                    popup = None
                     try:
                         await asyncio.sleep(3)
 
@@ -152,7 +162,6 @@ class TopJobsCrawler(BaseJobCrawler):
                             logger.error(
                                 "TopJobs: Could not find a large advertisement image."
                             )
-                            await popup.close()
                             self._count_jobs(failed=1)
                             continue
 
@@ -160,7 +169,9 @@ class TopJobsCrawler(BaseJobCrawler):
                             state="visible", timeout=POPUP_WAIT_TIMEOUT
                         )
                         screenshot_bytes = await img_locator.screenshot()
+                        # Close before OCR so the tab isn't held during Tesseract
                         await popup.close()
+                        popup = None
 
                         # OCR Processing
                         image = Image.open(io.BytesIO(screenshot_bytes)).convert("L")
@@ -184,6 +195,16 @@ class TopJobsCrawler(BaseJobCrawler):
                         logger.error(f"TopJobs: Failed to process {job['row_id']}: {e}")
                         self._count_jobs(failed=1)
                         job["error"] = str(e)
+                    finally:
+                        # A popup left open by a failed step would stay alive
+                        # for the rest of the run, one more tab per failed job
+                        if popup is not None:
+                            try:
+                                await popup.close()
+                            except Exception as e:
+                                logger.warning(
+                                    f"TopJobs: Could not close popup for {job['row_id']}: {e}"
+                                )
 
             await browser.close()
 
