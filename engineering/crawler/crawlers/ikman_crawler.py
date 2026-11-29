@@ -77,7 +77,7 @@ class IkmanCrawler(BaseJobCrawler):
                 "--blink-settings=imagesEnabled=false",
             ],
         )
-        
+
         # max_session_permit is the real limit here.
         dispatcher = MemoryAdaptiveDispatcher(
             memory_threshold_percent=98.0,
