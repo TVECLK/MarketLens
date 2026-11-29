@@ -10,7 +10,7 @@ from parsers import IkmanParser
 from utils import ThunderAuth
 from pydantic import ValidationError
 from models import RawJobInput
-from config import BATCH_SIZE
+from config import BATCH_SIZE, CRAWL_CONCURRENCY
 
 from crawl4ai import (
     AsyncWebCrawler,
@@ -64,11 +64,26 @@ class IkmanCrawler(BaseJobCrawler):
         job_batch: List[RawJobInput] = []
         usable_jobs = 0
 
+        # Tuned for small containers
         browser_config = BrowserConfig(
-            headless=True, extra_args=["--disable-gpu", "--no-sandbox"]
+            headless=True,
+            light_mode=True,
+            memory_saving_mode=True,
+            avoid_ads=True,
+            extra_args=[
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--blink-settings=imagesEnabled=false",
+            ],
         )
+        
+        # max_session_permit is the real limit here.
         dispatcher = MemoryAdaptiveDispatcher(
-            memory_threshold_percent=80.0, max_session_permit=10
+            memory_threshold_percent=98.0,
+            recovery_threshold_percent=97.0,
+            critical_threshold_percent=99.0,
+            max_session_permit=CRAWL_CONCURRENCY,
         )
 
         async with AsyncWebCrawler(config=browser_config) as crawler:
