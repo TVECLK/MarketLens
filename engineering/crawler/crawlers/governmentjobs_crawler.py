@@ -4,7 +4,7 @@ import httpx
 
 from io import BytesIO
 from typing import List
-from crawl4ai import AsyncWebCrawler
+from crawl4ai import AsyncWebCrawler, BrowserConfig
 from bs4 import BeautifulSoup
 from PIL import Image
 from .base_crawler import BaseJobCrawler, CrawlResult
@@ -50,8 +50,22 @@ class GovernmentJobsCrawler(BaseJobCrawler):
         base_url = "https://governmentjobs.lk/index.php?page={}&ipp=25&"
         jobs_data = []
 
+        # Tuned for small containers
+        browser_config = BrowserConfig(
+            headless=True,
+            light_mode=True,
+            memory_saving_mode=True,
+            avoid_ads=True,
+            extra_args=[
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--blink-settings=imagesEnabled=false",
+            ],
+        )
+
         # Open the crawler once for the whole process
-        async with AsyncWebCrawler() as crawler:
+        async with AsyncWebCrawler(config=browser_config) as crawler:
             result = await crawler.arun(
                 url="https://governmentjobs.lk/index.php?page=1&ipp=25&"
             )
