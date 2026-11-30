@@ -63,7 +63,7 @@ IAM → Frontend ("Access Token")
 Frontend → Backend API  (carries that token)
 ```
 
-Whenever the Frontend needs to call a protected Backend endpoint on behalf of the signed-in user, it uses an access token issued by IAM and scoped to the Backend's resource-server identifier. IAM issues a short-lived token whose audience (`aud`) is the Backend, and whose `scope` claim carries whatever permissions the user's role grants (e.g. `kpis:view`, `crawler:manage`). The token is attached to the request to the Backend as a Bearer token.
+Whenever the Frontend needs to call a protected Backend endpoint on behalf of the signed-in user, it uses an access token issued by IAM and scoped to the Backend's resource-server identifier. IAM issues a short-lived token whose audience (`aud`) is the Backend, and whose `scope` claim carries whatever permissions the user's role grants (e.g. `kpis:access`, `genders:update`, `sources:read`). The token is attached to the request to the Backend as a Bearer token.
 
 ---
 
@@ -93,7 +93,7 @@ IAM → Crawler ("Access Token")
 Crawler → Backend  (carries that token)
 ```
 
-The Crawler is not a human user — it runs on a schedule with nobody signed in. It follows the same token-request pattern as the Frontend, but as a machine client: it asks IAM for its own access token (scoped to the Backend, carrying whatever permission a scheduled ingestion job needs, e.g. `crawler:manage`) and attaches it to every call it makes to the Backend's Ingestion Service. The Backend validates this token exactly the same way it validates a user-originated one — the four checks in Section 5 don't distinguish between "a human's request" and "a scheduled job's own request."
+The Crawler is not a human user — it runs on a schedule with nobody signed in. It follows the same token-request pattern as the Frontend, but as a machine client: it asks IAM for its own access token (scoped to the Backend, carrying whatever permission a scheduled ingestion job needs, e.g. `crawler:runs`, `crawler:batch-save`, `crawler:reconcile`) and attaches it to every call it makes to the Backend's Ingestion Service. The Backend validates this token exactly the same way it validates a user-originated one — the four checks in Section 5 don't distinguish between "a human's request" and "a scheduled job's own request."
 
 ---
 
