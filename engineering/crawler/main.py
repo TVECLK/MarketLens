@@ -2,6 +2,7 @@ import asyncio
 import logging
 import sys
 
+from config import RUN_CRAWLERS_CONCURRENTLY
 from utils.crawler_run_manager import CrawlerManager
 from utils.email_alert import EmailAlertService
 
@@ -15,10 +16,16 @@ async def crawl_job():
     logger.info("\n--- Crawling Started ---")
 
     alert_service = EmailAlertService()
+    logger.info(
+        "Crawler run mode: %s",
+        "concurrent" if RUN_CRAWLERS_CONCURRENTLY else "sequential",
+    )
 
     try:
         manager = CrawlerManager(alert_service)
-        succeeded_sources = await manager.run_all_crawlers(concurrent=True)
+        succeeded_sources = await manager.run_all_crawlers(
+            concurrent=RUN_CRAWLERS_CONCURRENTLY
+        )
     except Exception as e:
         logger.exception("CRITICAL ERROR encountered during execution lifecycle")
         await alert_service.send_crash_alert(e)

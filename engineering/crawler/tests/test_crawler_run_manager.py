@@ -375,11 +375,22 @@ def patch_manager(monkeypatch, returned=None, error=None):
 
 
 async def test_crawl_job_does_not_exit_when_a_source_succeeded(monkeypatch):
+    monkeypatch.setattr(main, "RUN_CRAWLERS_CONCURRENTLY", True)
     fake_manager = patch_manager(monkeypatch, returned=[SOURCE_A])
 
     await main.crawl_job()  # a SystemExit here would fail the test
 
     fake_manager.run_all_crawlers.assert_awaited_once_with(concurrent=True)
+
+
+@pytest.mark.parametrize("concurrent", [True, False])
+async def test_crawl_job_passes_the_configured_run_mode(monkeypatch, concurrent):
+    monkeypatch.setattr(main, "RUN_CRAWLERS_CONCURRENTLY", concurrent)
+    fake_manager = patch_manager(monkeypatch, returned=[SOURCE_A])
+
+    await main.crawl_job()
+
+    fake_manager.run_all_crawlers.assert_awaited_once_with(concurrent=concurrent)
 
 
 async def test_crawl_job_exits_with_1_when_no_source_succeeded(monkeypatch):
