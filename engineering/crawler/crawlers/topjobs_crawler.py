@@ -140,7 +140,11 @@ class TopJobsCrawler(BaseJobCrawler):
                 f"TopJobs: Found {len(jobs)} jobs. Starting popup processing..."
             )
 
-            for i, job in enumerate(jobs):
+            for i, job in enumerate(jobs, start=1):
+                logger.info(
+                    f"TopJobs: Processing job {i}/{len(jobs)} on page {page_num} "
+                    f"({job['row_id']}): {job['title']} at {job['employer']}"
+                )
                 popup = None
                 try:
                     await asyncio.sleep(3)
