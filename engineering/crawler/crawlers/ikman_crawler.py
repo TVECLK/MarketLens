@@ -121,8 +121,16 @@ class IkmanCrawler(BaseJobCrawler):
                 urls=unique_urls, config=detail_config, dispatcher=dispatcher
             )
 
+            # Results stream back in completion order, not page order, so jobs
+            # are numbered against the whole queue instead of per page
+            i = 0
             async for result in results_generator:
+                i += 1
                 if not result.success or not result.markdown:
+                    logger.error(
+                        f"Ikman: Failed to fetch job {i}/{len(unique_urls)} "
+                        f"({result.url}): {result.error_message}"
+                    )
                     self._count_jobs(failed=1)
                     continue
 
@@ -137,6 +145,10 @@ class IkmanCrawler(BaseJobCrawler):
                     )
                     continue
 
+                logger.info(
+                    f"Ikman: Processing job {i}/{len(unique_urls)} ({result.url}): "
+                    f"{job_input.job_role} at {job_input.employer}"
+                )
                 self._count_jobs()
                 usable_jobs += self._is_usable(job_input)
                 job_batch.append(job_input)
