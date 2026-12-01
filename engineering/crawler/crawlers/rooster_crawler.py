@@ -2,7 +2,8 @@ import asyncio
 import httpx
 import logging
 import math
-from typing import List
+from contextlib import aclosing
+from typing import AsyncIterator, List
 from pydantic import ValidationError
 from utils import ThunderAuth
 from config import BATCH_SIZE
@@ -22,10 +23,11 @@ class RoosterCrawler(BaseJobCrawler):
         super().__init__()
         self._parser = RoosterParser(self.SOURCE_NAME)
 
-    async def _fetch_all_jobs(self, async_client: httpx.AsyncClient):
+    # Yields each job as soon as its page is fetched, so the caller can send
+    # batches to the backend while crawling continues instead of at the end.
+    async def _iter_jobs(self, async_client: httpx.AsyncClient) -> AsyncIterator[dict]:
         base_url = "https://api.rooster.jobs/jobSearch/jobs/search"
         limit = 20
-        all_jobs = []
 
         # Initial call to get total count
         payload = {
@@ -43,17 +45,17 @@ class RoosterCrawler(BaseJobCrawler):
             self._mark_page_failure(
                 f"Rooster: Request failed while fetching initial job page: {e}"
             )
-            return all_jobs
+            return
         except httpx.HTTPStatusError as e:
             self._mark_page_failure(
                 f"Rooster: Unexpected status {e.response.status_code} while fetching initial job page: {e}"
             )
-            return all_jobs
+            return
         except ValueError as e:
             self._mark_page_failure(
                 f"Rooster: Failed to decode JSON from initial job page response: {e}"
             )
-            return all_jobs
+            return
 
         try:
             total_jobs = response_json["body"]["count"]
@@ -61,7 +63,7 @@ class RoosterCrawler(BaseJobCrawler):
             self._mark_page_failure(
                 f"Rooster: Unexpected response structure, missing 'body.count': {e}"
             )
-            return all_jobs
+            return
 
         total_pages = math.ceil(total_jobs / limit)
         logger.info(
@@ -97,12 +99,15 @@ class RoosterCrawler(BaseJobCrawler):
                 )
                 continue
 
-            for job in page_jobs:
-                all_jobs.append(job)
+            for i, job in enumerate(page_jobs, start=1):
+                logger.info(
+                    f"Rooster: Processing job {i}/{len(page_jobs)} on page {page}: "
+                    f"{job.get('title')} at {job.get('company_name')}"
+                )
+                self._count_jobs()
+                yield job
 
             await asyncio.sleep(1)
-
-        return all_jobs
 
     async def crawl_jobs(
         self,
@@ -113,27 +118,27 @@ class RoosterCrawler(BaseJobCrawler):
 
         logger.info("Rooster: Rooster crawl started.")
 
-        job_data_list = await self._fetch_all_jobs(async_client)
-        self._count_jobs(attempted=len(job_data_list))
-
         job_batch: List[RawJobInput] = []
         usable_jobs = 0
 
-        for result in job_data_list:
-            try:
-                job_input = self._parser.parse_rule_based_fields(result, crawler_run_id)
-            except ValidationError as e:
-                logger.warning(f"Rooster: Skipping malformed job: {e}")
-                continue
+        async with aclosing(self._iter_jobs(async_client)) as jobs:
+            async for result in jobs:
+                try:
+                    job_input = self._parser.parse_rule_based_fields(
+                        result, crawler_run_id
+                    )
+                except ValidationError as e:
+                    logger.warning(f"Rooster: Skipping malformed job: {e}")
+                    continue
 
-            usable_jobs += self._is_usable(job_input)
-            job_batch.append(job_input)
+                usable_jobs += self._is_usable(job_input)
+                job_batch.append(job_input)
 
-            if len(job_batch) >= BATCH_SIZE:
-                logger.info(
-                    f"Rooster: Flushing full batch of {len(job_batch)} job records to backend."
-                )
-                await self._flush_batch(async_client, thunder_auth, job_batch)
+                if len(job_batch) >= BATCH_SIZE:
+                    logger.info(
+                        f"Rooster: Flushing full batch of {len(job_batch)} job records to backend."
+                    )
+                    await self._flush_batch(async_client, thunder_auth, job_batch)
 
         if job_batch:
             logger.info(
