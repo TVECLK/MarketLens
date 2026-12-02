@@ -19,6 +19,11 @@ BATCH_SIZE = 10
 # take a few hundred MB, so keep this low on memory-limited hosts.
 CRAWL_CONCURRENCY = int(os.getenv("CRAWL_CONCURRENCY") or "2")
 
+# Whether the crawlers of the active sources run in parallel or one after another.
+RUN_CRAWLERS_CONCURRENTLY = (
+    _getenv("RUN_CRAWLERS_CONCURRENTLY", "true").lower() == "true"
+)
+
 MAX_JOB_FAILURE_RATIO = float(os.getenv("MAX_JOB_FAILURE_RATIO") or "0.2")
 MIN_JOBS_FOR_FAILURE = int(os.getenv("MIN_JOBS_FOR_FAILURE") or "20")
 
