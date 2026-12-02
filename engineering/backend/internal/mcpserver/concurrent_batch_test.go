@@ -58,46 +58,35 @@ func jobIDs(jobs []ingestion.RawJobInput) []string {
 func TestSplitIntoGroups(t *testing.T) {
 	tests := []struct {
 		name       string
-		employers  []string
+		jobs       int
 		workers    int
 		wantGroups int
-		wantSize   int // size every group must have; 0 means not checked
+		wantSizes  []int
 	}{
-		{"jobs spread over the workers", employersN(20), 4, 4, 5},
-		{"employers are balanced by job count", append(append(repeat("a", 3), repeat("b", 3)...), append(repeat("c", 3), repeat("d", 3)...)...), 4, 4, 3},
-		{"fewer employers than workers", []string{"a", "b", "a"}, 4, 2, 0},
-		{"one employer is one group", repeat("a", 5), 4, 1, 5},
-		{"one worker is one group", employersN(6), 1, 1, 6},
-		{"spelling and case of an employer are ignored", []string{"Nawaloka", "Softlogic", "  nawaloka ", "NAWALOKA", "Softlogic"}, 3, 2, 0},
-		{"no jobs", nil, 4, 0, 0},
+		{"even split", 20, 4, 4, []int{5, 5, 5, 5}},
+		{"remainder is spread", 53, 8, 8, []int{7, 7, 7, 7, 7, 6, 6, 6}},
+		{"fewer jobs than workers", 3, 8, 3, []int{1, 1, 1}},
+		{"one worker is one group", 6, 1, 1, []int{6}},
+		{"no jobs", 0, 4, 0, nil},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			jobs := jobsOf(tt.employers...)
+			jobs := jobsOf(employersN(tt.jobs)...)
 			groups := splitIntoGroups(jobs, tt.workers)
 
 			if len(groups) != tt.wantGroups {
 				t.Fatalf("groups = %d, want %d", len(groups), tt.wantGroups)
 			}
-
-			total := 0
-			home := map[string]int{}
+			var ids []string
 			for gi, g := range groups {
-				total += len(g)
-				if tt.wantSize > 0 && len(g) != tt.wantSize {
-					t.Errorf("group %d has %d jobs, want %d", gi, len(g), tt.wantSize)
+				if len(g) != tt.wantSizes[gi] {
+					t.Errorf("group %d has %d jobs, want %d", gi, len(g), tt.wantSizes[gi])
 				}
-				for _, j := range g {
-					key := normalizeText(j.Employer)
-					if prev, ok := home[key]; ok && prev != gi {
-						t.Errorf("employer %q is split across groups %d and %d", key, prev, gi)
-					}
-					home[key] = gi
-				}
+				ids = append(ids, jobIDs(g)...)
 			}
-			if total != len(jobs) {
-				t.Errorf("groups hold %d jobs, want %d", total, len(jobs))
+			if !slices.Equal(ids, jobIDs(jobs)) {
+				t.Errorf("groups do not hold the jobs once each, in order: %v", ids)
 			}
 		})
 	}
@@ -224,16 +213,16 @@ func TestConcurrentProcessor(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
-			name:      "one employer is a single call",
+			name:      "one employer is split like any other",
 			jobs:      jobsOf(repeat("a", 12)...),
 			workers:   4,
-			wantCalls: 1,
+			wantCalls: 4,
 		},
 		{
 			name:        "a repeated ad is never sent",
 			jobs:        repeated,
 			workers:     4,
-			wantCalls:   2, // employers a and b remain, one group each
+			wantCalls:   2, // two jobs remain, one group each
 			wantNotSent: []string{"copy"},
 		},
 		{

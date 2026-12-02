@@ -95,38 +95,23 @@ func dropRepeatedJobs(jobs []ingestion.RawJobInput) []ingestion.RawJobInput {
 	return kept
 }
 
-// splitIntoGroups divides jobs into at most n groups of similar size
+// splitIntoGroups divides jobs, in order, into at most n groups whose sizes
+// differ by no more than one.
 func splitIntoGroups(jobs []ingestion.RawJobInput, n int) [][]ingestion.RawJobInput {
 	if len(jobs) == 0 {
 		return nil
 	}
-
-	var order []string
-	byEmployer := make(map[string][]ingestion.RawJobInput)
-	for _, j := range jobs {
-		key := normalizeText(j.Employer)
-		if _, ok := byEmployer[key]; !ok {
-			order = append(order, key)
+	n = min(max(n, 1), len(jobs))
+	groups := make([][]ingestion.RawJobInput, 0, n)
+	size, extra := len(jobs)/n, len(jobs)%n
+	start := 0
+	for i := 0; i < n; i++ {
+		end := start + size
+		if i < extra {
+			end++
 		}
-		byEmployer[key] = append(byEmployer[key], j)
-	}
-
-	// Largest employers first, ties by first appearance, so the sizes balance.
-	for i := 1; i < len(order); i++ {
-		for j := i; j > 0 && len(byEmployer[order[j]]) > len(byEmployer[order[j-1]]); j-- {
-			order[j], order[j-1] = order[j-1], order[j]
-		}
-	}
-
-	groups := make([][]ingestion.RawJobInput, min(n, len(order)))
-	for _, key := range order {
-		smallest := 0
-		for i := range groups {
-			if len(groups[i]) < len(groups[smallest]) {
-				smallest = i
-			}
-		}
-		groups[smallest] = append(groups[smallest], byEmployer[key]...)
+		groups = append(groups, jobs[start:end])
+		start = end
 	}
 	return groups
 }
