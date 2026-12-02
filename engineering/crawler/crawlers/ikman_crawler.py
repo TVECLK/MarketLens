@@ -10,7 +10,7 @@ from parsers import IkmanParser
 from utils import ThunderAuth
 from pydantic import ValidationError
 from models import RawJobInput
-from config import BATCH_SIZE, CRAWL_CONCURRENCY
+from config import BATCH_SIZE, BROWSER_RECYCLE_AFTER, CRAWL_CONCURRENCY
 
 from crawl4ai import (
     AsyncWebCrawler,
@@ -70,6 +70,9 @@ class IkmanCrawler(BaseJobCrawler):
             light_mode=True,
             memory_saving_mode=True,
             avoid_ads=True,
+            # A full crawl loads ~10k pages; without this the one browser
+            # session keeps growing until the container is OOM-killed
+            max_pages_before_recycle=BROWSER_RECYCLE_AFTER,
             extra_args=[
                 "--disable-gpu",
                 "--no-sandbox",

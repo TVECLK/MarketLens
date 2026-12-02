@@ -11,7 +11,7 @@ from .base_crawler import BaseJobCrawler, CrawlResult
 from .source_names import GOVERNMENTJOBS
 from utils import ThunderAuth
 from parsers import GovernmentJobsParser
-from config import BATCH_SIZE
+from config import BATCH_SIZE, BROWSER_RECYCLE_AFTER
 from pydantic import ValidationError
 from models import RawJobInput
 
@@ -56,6 +56,9 @@ class GovernmentJobsCrawler(BaseJobCrawler):
             light_mode=True,
             memory_saving_mode=True,
             avoid_ads=True,
+            # Every listing page and every job's image page loads in this one
+            # session; without this it keeps growing over a long crawl
+            max_pages_before_recycle=BROWSER_RECYCLE_AFTER,
             extra_args=[
                 "--disable-gpu",
                 "--no-sandbox",

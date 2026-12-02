@@ -1,4 +1,4 @@
-crawl4ai
+crawl4ai==0.9.6
 playwright
 python-dotenv
 apscheduler
