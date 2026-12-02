@@ -21,7 +21,7 @@ CRAWL_CONCURRENCY = int(os.getenv("CRAWL_CONCURRENCY") or "2")
 
 # Whether the crawlers of the active sources run in parallel or one after another.
 RUN_CRAWLERS_CONCURRENTLY = (
-    os.getenv("RUN_CRAWLERS_CONCURRENTLY", "true").strip().lower() == "true"
+    _getenv("RUN_CRAWLERS_CONCURRENTLY", "true").lower() == "true"
 )
 
 MAX_JOB_FAILURE_RATIO = float(os.getenv("MAX_JOB_FAILURE_RATIO") or "0.2")
