@@ -634,7 +634,8 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		workCtx, cancelWork := budget.withCutoff(ctx)
 		defer cancelWork()
 
-		failures, retryGaveUp := processWithRetry(workCtx, shutdown, ingestionSvc, rawJobs, retryDelay)
+		processor := newConcurrentProcessor(ingestionSvc, manualUploadConcurrency)
+		failures, retryGaveUp := processWithRetry(workCtx, shutdown, processor, rawJobs, retryDelay)
 		logFailedJobs(run.ID, failures)
 		interrupted, canReconcile := uploadEnded(retryGaveUp, workCtx.Err() != nil, len(failures))
 
