@@ -23,6 +23,10 @@ func (s *JobPostService) RestampListedJob(ctx context.Context, sourceID uint, ex
 	return s.store.RestampListedJob(ctx, sourceID, externalID, crawlerRunID)
 }
 
+func (s *JobPostService) MarkListingsSeen(ctx context.Context, crawlerRunID, sourceID uint, externalIDs []string) ([]string, error) {
+	return s.store.MarkListingsSeen(ctx, crawlerRunID, sourceID, externalIDs)
+}
+
 func (s *JobPostService) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex, externalID string) error {
 	return s.store.SaveOneJob(ctx, job, lshIndexRecords, externalID)
 }

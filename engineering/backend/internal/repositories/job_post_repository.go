@@ -57,6 +57,52 @@ func (r *Store) RestampListedJob(ctx context.Context, sourceID uint, externalID 
 	return result.RowsAffected > 0, nil
 }
 
+// MarkListingsSeen handles one check-in chunk for a source: every ad in
+// externalIDs that is listed on an open job gives that job crawlerRunID, so
+// reconciliation keeps it open. It returns the ids that were found, in no
+// particular order; an ad that is not listed, or whose job has closed, is
+// not found. Both steps run in one transaction.
+func (r *Store) MarkListingsSeen(ctx context.Context, crawlerRunID, sourceID uint, externalIDs []string) ([]string, error) {
+	if len(externalIDs) == 0 {
+		return nil, nil
+	}
+
+	var found []string
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var listed []models.SourceListing
+		if err := tx.Model(&models.SourceListing{}).
+			Select("source_listing.external_id, source_listing.job_post_id").
+			Joins("JOIN meta_data ON meta_data.job_post_id = source_listing.job_post_id").
+			Where("source_listing.source_id = ? AND source_listing.external_id IN ? AND meta_data.end_date IS NULL",
+				sourceID, externalIDs).
+			Find(&listed).Error; err != nil {
+			return err
+		}
+		if len(listed) == 0 {
+			return nil
+		}
+
+		// Several ads can be listed on one job (merged ads); update it once.
+		jobIDs := make([]uint, 0, len(listed))
+		seenJob := make(map[uint]bool, len(listed))
+		for _, l := range listed {
+			found = append(found, l.ExternalID)
+			if !seenJob[l.JobPostID] {
+				seenJob[l.JobPostID] = true
+				jobIDs = append(jobIDs, l.JobPostID)
+			}
+		}
+
+		return tx.Table("meta_data").
+			Where("job_post_id IN ? AND end_date IS NULL", jobIDs).
+			Update("crawler_run_id", crawlerRunID).Error
+	})
+	if err != nil {
+		return nil, wrapSaveErr(err, "marking listings seen failed")
+	}
+	return found, nil
+}
+
 // SaveOneJob persists a single new job — employer/job_type/skills
 // FirstOrCreate lookups, geo and source lookups, ai_version FirstOrCreate,
 // the job itself, then its LSH records keyed off the job's real DB id —

@@ -154,27 +154,29 @@ Checks, the same as batch-save, done before any write:
 | Source not registered, or disabled | 422 |
 | Database error | 503 (the crawler retries) |
 
-The work, in one transaction, with the IDs passed as one array parameter:
+The IDs are trimmed (the same as batch-save) and repeats are dropped. Then, in one
+transaction:
 
 ```sql
--- 1. Mark known, open jobs as seen in this run
-UPDATE meta_data m
-SET crawler_run_id = $1
+-- 1. Find the IDs listed on an open job
+SELECT l.external_id, l.job_post_id
 FROM source_listing l
-WHERE l.source_id = $2
-  AND l.external_id = ANY($3::text[])
-  AND m.job_post_id = l.job_post_id
+JOIN meta_data m ON m.job_post_id = l.job_post_id
+WHERE l.source_id = $1
+  AND l.external_id IN ($2, $3, ...)
   AND m.end_date IS NULL;
 
--- 2. Return the IDs that are not known
-SELECT x FROM unnest($3::text[]) AS x
-WHERE NOT EXISTS (
-  SELECT 1 FROM source_listing l
-  WHERE l.source_id = $2 AND l.external_id = x);
+-- 2. Stamp those jobs with this run, once per job
+UPDATE meta_data
+SET crawler_run_id = $1
+WHERE job_post_id IN (...) AND end_date IS NULL;
 ```
 
-Both queries use the primary key, so a chunk of 500 takes a few milliseconds. Several IDs
-can point to the same job (merged ads). Updating that job once per ID is harmless.
+Every requested ID not found in step 1 is returned as unknown, in the order sent. An ad
+listed on a closed job is not found, so it is reported as unknown. Step 1 uses the primary
+key, so a chunk of 500 takes a few milliseconds. Several IDs can point to the same job
+(merged ads); that job is updated once. `IN` is used instead of a Postgres array so the
+same code runs on the SQLite test database.
 
 Files:
 
