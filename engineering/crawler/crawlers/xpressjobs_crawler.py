@@ -2,15 +2,13 @@ import asyncio
 import httpx
 import logging
 
-from typing import List
+from contextlib import aclosing
+from typing import AsyncIterator
 from bs4 import BeautifulSoup
-from pydantic import ValidationError
 from .base_crawler import BaseJobCrawler, CrawlResult
 from .source_names import XPRESSJOBS
 from utils import ThunderAuth
 from parsers import XpressJobsParser
-from models import RawJobInput
-from config import BATCH_SIZE
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +64,9 @@ class XpressJobsCrawler(BaseJobCrawler):
             logger.warning(f"Unexpected response structure for job {job_id}: {e}")
             return None
 
-    async def _process_all_jobs(self, async_client: httpx.AsyncClient):
-        final_data = []
+    # Yields each job as soon as its details are fetched, so the caller can send
+    # batches to the backend while crawling continues instead of at the end.
+    async def _iter_jobs(self, async_client: httpx.AsyncClient) -> AsyncIterator[dict]:
         page = 1
 
         while True:
@@ -94,16 +93,29 @@ class XpressJobsCrawler(BaseJobCrawler):
                 break
 
             # Process each job on the current page
-            for job_summary in jobs_list:
-                job_id = job_summary["jobId"]
+            for i, job_summary in enumerate(jobs_list, start=1):
+                # One malformed entry is one failed job; it must not end the
+                # whole crawl with a KeyError
+                job_id = (
+                    job_summary.get("jobId") if isinstance(job_summary, dict) else None
+                )
+                if not job_id:
+                    logger.error(
+                        f"XpressJobs: Job {i}/{len(jobs_list)} on page {page} "
+                        f"has no jobId, skipping it"
+                    )
+                    self._count_jobs(failed=1)
+                    continue
+
                 logger.info(
-                    f"XpressJobs: Processing job {job_id}: {job_summary['jobTitle']}"
+                    f"XpressJobs: Processing job {i}/{len(jobs_list)} on page {page} "
+                    f"({job_id}): {job_summary.get('jobTitle')}"
                 )
 
                 details = await self._fetch_job_details(async_client, job_id)
                 if details:
-                    final_data.append(details)
                     self._count_jobs()
+                    yield details
                 else:
                     self._count_jobs(failed=1)
 
@@ -114,8 +126,6 @@ class XpressJobsCrawler(BaseJobCrawler):
 
             await asyncio.sleep(10)
 
-        return final_data
-
     async def crawl_jobs(
         self,
         crawler_run_id: int,
@@ -125,32 +135,13 @@ class XpressJobsCrawler(BaseJobCrawler):
 
         logger.info("XpressJobs: Xpress jobs crawl started.")
 
-        job_data_list = await self._process_all_jobs(async_client)
-
-        job_batch: List[RawJobInput] = []
-        usable_jobs = 0
-
-        for result in job_data_list:
-            try:
-                job_input = self._parser.parse_rule_based_fields(result, crawler_run_id)
-            except ValidationError as e:
-                logger.warning(f"XpressJobs: Skipping malformed job: {e}")
-                continue
-
-            usable_jobs += self._is_usable(job_input)
-            job_batch.append(job_input)
-
-            if len(job_batch) >= BATCH_SIZE:
-                logger.info(
-                    f"XpressJobs: Flushing full batch of {len(job_batch)} job records to backend."
-                )
-                await self._flush_batch(async_client, thunder_auth, job_batch)
-
-        if job_batch:
-            logger.info(
-                f"XpressJobs: Flushing remaining {len(job_batch)} job records to backend."
+        async with aclosing(self._iter_jobs(async_client)) as jobs:
+            usable_jobs = await self._save_stream(
+                jobs,
+                lambda job: self._parser.parse_rule_based_fields(job, crawler_run_id),
+                async_client,
+                thunder_auth,
             )
-            await self._flush_batch(async_client, thunder_auth, job_batch)
 
         result = self._finish_crawl(usable_jobs)
         logger.info("XpressJobs: Xpress jobs crawl pass concluded.")

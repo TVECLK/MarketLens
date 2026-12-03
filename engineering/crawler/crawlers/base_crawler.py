@@ -1,12 +1,14 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import logging
-from typing import List
+from typing import AsyncIterator, Callable, List, TypeVar
 
 import httpx
+from pydantic import ValidationError
 
 from config import (
     BACKEND_BASE_URL,
+    BATCH_SIZE,
     MAX_JOB_FAILURE_RATIO,
     MIN_JOBS_FOR_FAILURE,
 )
@@ -18,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
 RETRYABLE_STATUS_CODES = {500, 502, 503, 504, 429, 408}
+
+# Whatever a crawler's job stream yields before it is parsed into a RawJobInput
+T = TypeVar("T")
 
 
 class CrawlIncompleteError(Exception):
@@ -116,6 +121,52 @@ class BaseJobCrawler(ABC):
         thunder_auth: ThunderAuth,
     ) -> CrawlResult:
         pass
+
+    # Parses each item `jobs` yields with `parse` and saves the jobs to the
+    # backend in batches of BATCH_SIZE, while the crawl is still running.
+    # Returns the number of usable jobs, for _finish_crawl.
+    #
+    # The last, partial batch is sent in a finally, so jobs already fetched are
+    # saved even when the stream or `parse` raises partway, or the crawl is
+    # cancelled. Without it, up to BATCH_SIZE - 1 jobs were lost whenever a
+    # crawl stopped with an exception. (A pod that is killed outright, e.g. on
+    # an OOM kill, still loses them: no code runs then.)
+    async def _save_stream(
+        self,
+        jobs: AsyncIterator[T],
+        parse: Callable[[T], RawJobInput],
+        async_client: httpx.AsyncClient,
+        thunder_auth: ThunderAuth,
+    ) -> int:
+        job_batch: List[RawJobInput] = []
+        usable_jobs = 0
+
+        try:
+            async for item in jobs:
+                try:
+                    job_input = parse(item)
+                except ValidationError as e:
+                    logger.warning(f"{self.source_name}: Skipping malformed job: {e}")
+                    continue
+
+                usable_jobs += self._is_usable(job_input)
+                job_batch.append(job_input)
+
+                if len(job_batch) >= BATCH_SIZE:
+                    logger.info(
+                        f"{self.source_name}: Flushing full batch of "
+                        f"{len(job_batch)} job records to backend."
+                    )
+                    await self._flush_batch(async_client, thunder_auth, job_batch)
+        finally:
+            if job_batch:
+                logger.info(
+                    f"{self.source_name}: Flushing remaining {len(job_batch)} "
+                    f"job records to backend."
+                )
+                await self._flush_batch(async_client, thunder_auth, job_batch)
+
+        return usable_jobs
 
     async def _flush_batch(
         self,

@@ -2,15 +2,14 @@ import httpx
 import logging
 import re
 import math
-from typing import List
+from contextlib import aclosing
+from typing import AsyncIterator
 
 from .base_crawler import BaseJobCrawler, CrawlResult
 from .source_names import IKMAN
 from parsers import IkmanParser
 from utils import ThunderAuth
-from pydantic import ValidationError
-from models import RawJobInput
-from config import BATCH_SIZE, BROWSER_RECYCLE_AFTER, CRAWL_CONCURRENCY
+from config import CRAWL_CONCURRENCY, BROWSER_RECYCLE_AFTER
 
 from crawl4ai import (
     AsyncWebCrawler,
@@ -18,6 +17,9 @@ from crawl4ai import (
     BrowserConfig,
     MemoryAdaptiveDispatcher,
 )
+
+# crawl4ai's per-page result; renamed so it isn't confused with our CrawlResult
+from crawl4ai import CrawlResult as CrawlResultPage
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,25 @@ class IkmanCrawler(BaseJobCrawler):
                 )
                 return 1
 
+    # Yields (position, result) for each detail page fetched, and counts the
+    # ones that failed. Results stream back in completion order, not page
+    # order, so jobs are numbered against the whole queue instead of per page.
+    async def _iter_fetched_jobs(
+        self, results: AsyncIterator[CrawlResultPage], total: int
+    ) -> AsyncIterator[tuple[int, CrawlResultPage]]:
+        i = 0
+        async for result in results:
+            i += 1
+            if not result.success or not result.markdown:
+                logger.error(
+                    f"Ikman: Failed to fetch job {i}/{total} "
+                    f"({result.url}): {result.error_message}"
+                )
+                self._count_jobs(failed=1)
+                continue
+            self._count_jobs()
+            yield i, result
+
     async def crawl_jobs(
         self,
         crawler_run_id: int,
@@ -60,9 +81,6 @@ class IkmanCrawler(BaseJobCrawler):
         logger.info("Ikman: Ikman crawl started.")
 
         max_pages = await self._get_last_page_from_text()
-
-        job_batch: List[RawJobInput] = []
-        usable_jobs = 0
 
         # Tuned for small containers
         browser_config = BrowserConfig(
@@ -121,31 +139,26 @@ class IkmanCrawler(BaseJobCrawler):
                 urls=unique_urls, config=detail_config, dispatcher=dispatcher
             )
 
-            async for result in results_generator:
-                if not result.success or not result.markdown:
-                    self._count_jobs(failed=1)
-                    continue
+            total = len(unique_urls)
 
-                try:
-                    job_input = self._parser.parse_rule_based_fields(
-                        markdown=result.markdown.raw_markdown,
-                        crawler_run_id=crawler_run_id,
-                    )
-                except ValidationError as e:
-                    logger.warning(
-                        f"Ikman: Skipping malformed job at {result.url}: {e}"
-                    )
-                    continue
+            def parse(item):
+                i, result = item
+                job_input = self._parser.parse_rule_based_fields(
+                    markdown=result.markdown.raw_markdown,
+                    crawler_run_id=crawler_run_id,
+                )
+                logger.info(
+                    f"Ikman: Processing job {i}/{total} ({result.url}): "
+                    f"{job_input.job_role} at {job_input.employer}"
+                )
+                return job_input
 
-                self._count_jobs()
-                usable_jobs += self._is_usable(job_input)
-                job_batch.append(job_input)
-
-                if len(job_batch) >= BATCH_SIZE:
-                    await self._flush_batch(async_client, thunder_auth, job_batch)
-
-            if job_batch:
-                await self._flush_batch(async_client, thunder_auth, job_batch)
+            async with aclosing(
+                self._iter_fetched_jobs(results_generator, total)
+            ) as jobs:
+                usable_jobs = await self._save_stream(
+                    jobs, parse, async_client, thunder_auth
+                )
 
         result = self._finish_crawl(usable_jobs)
         logger.info("Ikman: Ikman crawl pass concluded.")
