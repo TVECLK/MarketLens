@@ -63,13 +63,15 @@ row per live ad, about 15,000 rows and 2–3 MB, and does not grow over time.
 
 ```sql
 CREATE TABLE IF NOT EXISTS source_listing (
-    source_id    INT  NOT NULL REFERENCES source(id),
-    external_id  TEXT NOT NULL,
-    job_post_id  INT  NOT NULL REFERENCES job_post(id) ON DELETE CASCADE,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    source_id   INT    NOT NULL REFERENCES source(id)   ON DELETE CASCADE,
+    external_id TEXT   NOT NULL,
+    job_post_id BIGINT NOT NULL REFERENCES job_post(id) ON DELETE CASCADE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (source_id, external_id)
 );
-CREATE INDEX IF NOT EXISTS idx_source_listing_job ON source_listing (job_post_id);
+
+CREATE INDEX IF NOT EXISTS idx_source_listing_job_post_id
+    ON source_listing (job_post_id);
 ```
 
 Why a separate table instead of an `external_id` column on `meta_data`:
@@ -88,8 +90,7 @@ Why a separate table instead of an `external_id` column on `meta_data`:
 
 Changes:
 
-- `backend/sql/schema.sql`: the table and its index, applied through the usual migration
-  process.
+- `backend/sql/schema.sql`: the table and its index, added directly to the schema.
 - New model `internal/models/source_listing.go` (`SourceListing`, table name
   `source_listing`).
 
