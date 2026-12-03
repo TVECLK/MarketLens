@@ -36,6 +36,7 @@ type batchSaveJobInput struct {
 	Description  string `json:"description"`
 	CrawlerRunID uint   `json:"crawler_run_id"`
 	Source       string `json:"source"`
+	ExternalID   string `json:"external_id"`
 }
 
 func (h *Handler) BatchSaveJobsHandler(c *gin.Context) {
@@ -60,6 +61,7 @@ func (h *Handler) BatchSaveJobsHandler(c *gin.Context) {
 			Description:  j.Description,
 			CrawlerRunID: j.CrawlerRunID,
 			Source:       j.Source,
+			ExternalID:   j.ExternalID,
 		}
 	}
 
