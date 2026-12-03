@@ -4,7 +4,7 @@ import httpx
 
 from io import BytesIO
 from contextlib import aclosing
-from typing import AsyncIterator, List
+from typing import AsyncIterator
 from crawl4ai import AsyncWebCrawler, BrowserConfig
 from bs4 import BeautifulSoup
 from PIL import Image
@@ -12,9 +12,7 @@ from .base_crawler import BaseJobCrawler, CrawlResult
 from .source_names import GOVERNMENTJOBS
 from utils import ThunderAuth
 from parsers import GovernmentJobsParser
-from config import BATCH_SIZE, BROWSER_RECYCLE_AFTER
-from pydantic import ValidationError
-from models import RawJobInput
+from config import BROWSER_RECYCLE_AFTER
 
 # pytesseract path setup in docker container
 pytesseract.pytesseract.tesseract_cmd = "/usr/bin/tesseract"
@@ -74,6 +72,12 @@ class GovernmentJobsCrawler(BaseJobCrawler):
             result = await crawler.arun(
                 url="https://governmentjobs.lk/index.php?page=1&ipp=25&"
             )
+            if not result.success:
+                self._mark_page_failure(
+                    f"GovernmentJobs: Failed to fetch the first listing page: "
+                    f"{result.error_message}"
+                )
+                return
             soup = BeautifulSoup(result.html, "html.parser")
 
             pagination = soup.select_one(".category-results .paginate")
@@ -82,13 +86,29 @@ class GovernmentJobsCrawler(BaseJobCrawler):
                     "GovernmentJobs: Could not find the pagination element."
                 )
                 return
-            total_pages = int(pagination.text.split()[-1])
+            # The last word of the pagination is the page count; anything else
+            # means the layout changed
+            try:
+                total_pages = int(pagination.text.split()[-1])
+            except (ValueError, IndexError):
+                self._mark_page_failure(
+                    f"GovernmentJobs: Could not read the page count from the "
+                    f"pagination text {pagination.text.strip()!r}"
+                )
+                return
 
             for page_num in range(1, total_pages + 1):
                 current_url = base_url.format(page_num)
 
-                # Fetch the specific page
-                page_result = await crawler.arun(url=current_url)
+                # Fetch the specific page. arun normally reports a failure in
+                # its result, but a crashed browser makes it raise instead.
+                try:
+                    page_result = await crawler.arun(url=current_url)
+                except Exception as e:
+                    self._mark_page_failure(
+                        f"GovernmentJobs: Failed to fetch listing page {page_num}: {e}"
+                    )
+                    continue
                 if not page_result.success:
                     self._mark_page_failure(
                         f"GovernmentJobs: Failed to fetch listing page {page_num}"
@@ -167,34 +187,14 @@ class GovernmentJobsCrawler(BaseJobCrawler):
 
         logger.info("GovernmentJobs: Government jobs crawl started.")
 
-        job_batch: List[RawJobInput] = []
-        usable_jobs = 0
-
-        # aclosing makes sure the browser is closed even if this loop raises
+        # aclosing makes sure the browser is closed even if saving raises
         async with aclosing(self._iter_jobs(async_client)) as jobs:
-            async for result in jobs:
-                try:
-                    job_input = self._parser.parse_rule_based_fields(
-                        result, crawler_run_id
-                    )
-                except ValidationError as e:
-                    logger.warning(f"GovernmentJobs: Skipping malformed job: {e}")
-                    continue
-
-                usable_jobs += self._is_usable(job_input)
-                job_batch.append(job_input)
-
-                if len(job_batch) >= BATCH_SIZE:
-                    logger.info(
-                        f"GovernmentJobs: Flushing full batch of {len(job_batch)} job records to backend."
-                    )
-                    await self._flush_batch(async_client, thunder_auth, job_batch)
-
-        if job_batch:
-            logger.info(
-                f"GovernmentJobs: Flushing remaining {len(job_batch)} job records to backend."
+            usable_jobs = await self._save_stream(
+                jobs,
+                lambda job: self._parser.parse_rule_based_fields(job, crawler_run_id),
+                async_client,
+                thunder_auth,
             )
-            await self._flush_batch(async_client, thunder_auth, job_batch)
 
         result = self._finish_crawl(usable_jobs)
         logger.info("GovernmentJobs: Government jobs crawl pass concluded.")

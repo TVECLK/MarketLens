@@ -3,15 +3,12 @@ import httpx
 import logging
 import math
 from contextlib import aclosing
-from typing import AsyncIterator, List
-from pydantic import ValidationError
+from typing import AsyncIterator
 from utils import ThunderAuth
-from config import BATCH_SIZE
 
 from .base_crawler import BaseJobCrawler, CrawlResult
 from .source_names import ROOSTER
 from parsers import RoosterParser
-from models import RawJobInput
 
 logger = logging.getLogger(__name__)
 
@@ -98,8 +95,23 @@ class RoosterCrawler(BaseJobCrawler):
                     f"Rooster: Missing 'body.data' on page {page}, skipping: {e}"
                 )
                 continue
+            # `"data": null` gets past the lookup above, but would raise a
+            # TypeError in the loop below and end the whole crawl
+            if not isinstance(page_jobs, list):
+                self._mark_page_failure(
+                    f"Rooster: 'body.data' on page {page} is "
+                    f"{type(page_jobs).__name__}, not a list, skipping"
+                )
+                continue
 
             for i, job in enumerate(page_jobs, start=1):
+                if not isinstance(job, dict):
+                    logger.error(
+                        f"Rooster: Job {i}/{len(page_jobs)} on page {page} is "
+                        f"{type(job).__name__}, not an object, skipping it"
+                    )
+                    self._count_jobs(failed=1)
+                    continue
                 logger.info(
                     f"Rooster: Processing job {i}/{len(page_jobs)} on page {page}: "
                     f"{job.get('title')} at {job.get('company_name')}"
@@ -118,33 +130,13 @@ class RoosterCrawler(BaseJobCrawler):
 
         logger.info("Rooster: Rooster crawl started.")
 
-        job_batch: List[RawJobInput] = []
-        usable_jobs = 0
-
         async with aclosing(self._iter_jobs(async_client)) as jobs:
-            async for result in jobs:
-                try:
-                    job_input = self._parser.parse_rule_based_fields(
-                        result, crawler_run_id
-                    )
-                except ValidationError as e:
-                    logger.warning(f"Rooster: Skipping malformed job: {e}")
-                    continue
-
-                usable_jobs += self._is_usable(job_input)
-                job_batch.append(job_input)
-
-                if len(job_batch) >= BATCH_SIZE:
-                    logger.info(
-                        f"Rooster: Flushing full batch of {len(job_batch)} job records to backend."
-                    )
-                    await self._flush_batch(async_client, thunder_auth, job_batch)
-
-        if job_batch:
-            logger.info(
-                f"Rooster: Flushing remaining {len(job_batch)} job records to backend."
+            usable_jobs = await self._save_stream(
+                jobs,
+                lambda job: self._parser.parse_rule_based_fields(job, crawler_run_id),
+                async_client,
+                thunder_auth,
             )
-            await self._flush_batch(async_client, thunder_auth, job_batch)
 
         result = self._finish_crawl(usable_jobs)
         logger.info("Rooster: Rooster crawl pass concluded.")

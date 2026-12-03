@@ -6,17 +6,14 @@ import pytesseract
 import httpx
 
 from contextlib import aclosing
-from typing import AsyncIterator, List
+from typing import AsyncIterator
 from bs4 import BeautifulSoup
 from PIL import Image
 from playwright.async_api import Browser, async_playwright
-from pydantic import ValidationError
 from .base_crawler import BaseJobCrawler, CrawlResult
 from .source_names import TOPJOBS
 from utils import ThunderAuth
 from parsers import TopJobsParser
-from models import RawJobInput
-from config import BATCH_SIZE
 
 
 # pytesseract path setup in docker container
@@ -227,34 +224,14 @@ class TopJobsCrawler(BaseJobCrawler):
 
         logger.info("TopJobs: Top jobs crawl started.")
 
-        job_batch: List[RawJobInput] = []
-        usable_jobs = 0
-
-        # aclosing makes sure the browser is closed even if this loop raises
+        # aclosing makes sure the browser is closed even if saving raises
         async with aclosing(self._iter_jobs()) as jobs:
-            async for result in jobs:
-                try:
-                    job_input = self._parser.parse_rule_based_fields(
-                        result, crawler_run_id
-                    )
-                except ValidationError as e:
-                    logger.warning(f"TopJobs: Skipping malformed job: {e}")
-                    continue
-
-                usable_jobs += self._is_usable(job_input)
-                job_batch.append(job_input)
-
-                if len(job_batch) >= BATCH_SIZE:
-                    logger.info(
-                        f"TopJobs: Flushing full batch of {len(job_batch)} job records to backend."
-                    )
-                    await self._flush_batch(async_client, thunder_auth, job_batch)
-
-        if job_batch:
-            logger.info(
-                f"TopJobs: Flushing remaining {len(job_batch)} job records to backend."
+            usable_jobs = await self._save_stream(
+                jobs,
+                lambda job: self._parser.parse_rule_based_fields(job, crawler_run_id),
+                async_client,
+                thunder_auth,
             )
-            await self._flush_batch(async_client, thunder_auth, job_batch)
 
         result = self._finish_crawl(usable_jobs)
         logger.info("TopJobs: Top jobs crawl pass concluded.")
