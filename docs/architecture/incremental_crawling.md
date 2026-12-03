@@ -113,12 +113,18 @@ manual uploads through MCP keep working.
 3. **New job.** `SaveOneJob` inserts the listing row inside its existing transaction, after
    the job insert:
    `INSERT … ON CONFLICT (source_id, external_id) DO UPDATE SET job_post_id = excluded.job_post_id`.
-   The fast path has already handled an ad whose listed job is open, so a conflict here
-   means the existing row points at a closed job. Pointing it at the new job keeps the ad
-   known.
+   The fast path takes no lock, so two concurrent saves of one ad (a retry sent while the
+   original is still in flight) can both miss it. To close that race, the transaction first
+   takes `pg_advisory_xact_lock(source_id, hashtext(external_id))`, then looks the ad up
+   again. If it is now listed on an open job, that job only gets the run's id and nothing is
+   inserted. The lock covers only the database work, not the LLM call, so in a race the
+   loser wastes one extraction but writes no second job. Past that check, a conflict means
+   the existing row points at a closed job. Pointing it at the new job keeps the ad known.
 4. **Merged into an existing job.** `UpdateDuplicateJob` also writes a listing row that
    points at the matched job, with the same upsert. Next time, the seen endpoint will know
-   this ad.
+   this ad. It takes the same lock and look-up first: if a concurrent save has just listed
+   the ad on another open job, that job keeps the listing and gets the run's id, so it is
+   not left open with no ad pointing at it.
 
 No change is needed for a closed job's ad that appears again. Reconciliation deletes the
 listing row when it closes the job (see §6), so the returning ad is unknown, is scraped,
@@ -331,6 +337,7 @@ does close the missed jobs, as it does today.
 | Batch-save fails for a new ad | No listing row is written, so the next run reports the ad as unknown and scrapes it again. |
 | The crawl crashes after check-in | Reconciliation runs only for crawlers that completed, so nothing is closed. The next run checks in again. |
 | A crawl is re-run, or batch-save is retried | The fast path finds the listing row and only stamps the run. No duplicate job is created. |
+| A retry runs while the original batch-save is still in flight | Both can miss the fast path. The per-ad advisory lock in `SaveOneJob` makes the second save wait, look again and only stamp the run. No duplicate job is created. |
 | The same job is listed under several IDs, on one site or across sites | The similarity check merges them, and each ID gets a listing row that points at the one job. |
 | An ad is removed, then listed again | Its listing row was deleted when its job closed, so it is unknown, scraped, and saved as a new job. |
 | An ad appears on two listing pages in one sweep (ikman top ads, or page shifts) | `crawl_jobs` drops repeated IDs before check-in. |
