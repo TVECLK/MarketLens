@@ -447,6 +447,7 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 		name         string
 		sources      []string
 		unknownRun   bool
+		runStatus    string // the current run's status, if not RUNNING
 		wantAffected int64
 		wantExpired  []string
 		wantErr      error
@@ -507,6 +508,18 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			unknownRun: true,
 			wantErr:    gorm.ErrRecordNotFound,
 		},
+		{
+			name:      "completed crawler run closes nothing",
+			sources:   []string{"Rooster"},
+			runStatus: "COMPLETED",
+			wantErr:   repositories.ErrRunNotRunning,
+		},
+		{
+			name:      "failed crawler run closes nothing",
+			sources:   []string{"Rooster"},
+			runStatus: "FAILED",
+			wantErr:   repositories.ErrRunNotRunning,
+		},
 	}
 
 	for _, tt := range tests {
@@ -550,6 +563,18 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			if tt.unknownRun {
 				runID = 9999
 			}
+			if tt.runStatus != "" {
+				if err := db.Model(&models.CrawlerRun{}).Where("id = ?", currentRunID).
+					Update("status", tt.runStatus).Error; err != nil {
+					t.Fatalf("failed to set run status: %v", err)
+				}
+			}
+
+			// Every job has one listed ad. Jobs without a source get theirs on
+			// Rooster, as a merged ad from another source would.
+			for label, id := range jobs {
+				seedListing(t, db, roosterID, "ad-"+label, id)
+			}
 
 			affected, err := store.ReconcileStaleVacancies(context.Background(), runID, tt.sources)
 
@@ -578,8 +603,12 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			for label, id := range jobs {
 				endDate := loadMeta(t, db, id).EndDate
 				lshRows := countRows(t, db, &models.LshIndex{}, "job_post_id = ?", id)
+				listingRows := countRows(t, db, &models.SourceListing{}, "job_post_id = ?", id)
 
 				if expired[label] {
+					if listingRows != 0 {
+						t.Errorf("%s: expected its listing rows to be removed, got %d", label, listingRows)
+					}
 					if endDate == nil {
 						t.Errorf("%s: expected the job to be expired", label)
 					} else if sharedEndDate == nil {
@@ -599,6 +628,9 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 				}
 				if lshRows != 1 {
 					t.Errorf("%s: expected its LSH rows to be kept, got %d", label, lshRows)
+				}
+				if listingRows != 1 {
+					t.Errorf("%s: expected its listing row to be kept, got %d", label, listingRows)
 				}
 			}
 		})

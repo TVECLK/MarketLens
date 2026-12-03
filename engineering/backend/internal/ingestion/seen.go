@@ -27,13 +27,22 @@ type SeenResult struct {
 
 // SeenError is a MarkListingsSeen failure with the HTTP status to answer
 // with: 400 for a bad request, 422 for a run or source the check-in can
-// never succeed for, 503 when a retry may help.
+// never succeed for, 503 when a retry may help. Message is safe to send to
+// the client; Cause, if set, is the underlying error, which is only logged.
 type SeenError struct {
 	StatusCode int
 	Message    string
+	Cause      error
 }
 
-func (e *SeenError) Error() string { return e.Message }
+func (e *SeenError) Error() string {
+	if e.Cause != nil {
+		return e.Message + ": " + e.Cause.Error()
+	}
+	return e.Message
+}
+
+func (e *SeenError) Unwrap() error { return e.Cause }
 
 // MarkListingsSeen is the check-in for one chunk of ads a crawler found on
 // the listing pages of source. Ads the backend already holds as open jobs get
@@ -63,7 +72,7 @@ func (s *IngestionService) MarkListingsSeen(ctx context.Context, crawlerRunID ui
 		if errors.Is(err, repositories.ErrPermanentSaveFailure) {
 			status = http.StatusUnprocessableEntity
 		}
-		return SeenResult{}, &SeenError{StatusCode: status, Message: fmt.Sprintf("marking listings seen: %v", err)}
+		return SeenResult{}, &SeenError{StatusCode: status, Message: "marking listings seen failed", Cause: err}
 	}
 
 	known := make(map[string]bool, len(found))

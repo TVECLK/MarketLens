@@ -240,6 +240,12 @@ func (r *Store) UpdateDuplicateJob(ctx context.Context, jobPostID, crawlerRunID,
 	})
 }
 
+// ReconcileStaleVacancies closes the open jobs of the given sources that were
+// not seen in currentRunID, deleting their LSH and source_listing rows. Only
+// active, non-deleted sources are reconciled. It returns how many jobs closed.
+// currentRunID must be RUNNING: every open job not stamped with it is closed,
+// so a finished or wrong run would close jobs that are still listed. An
+// unknown run is gorm.ErrRecordNotFound, a finished one ErrRunNotRunning.
 func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, sources []string) (int64, error) {
 	// Nothing to reconcile without a source; skip the database round trip
 	if len(sources) == 0 {
@@ -254,6 +260,9 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 		if err := tx.First(&run, currentRunID).Error; err != nil {
 			return err
 		}
+		if run.Status != "RUNNING" {
+			return fmt.Errorf("%w: run %d is %s", ErrRunNotRunning, currentRunID, run.Status)
+		}
 
 		// Only active, non-deleted sources are reconciled, whatever their type:
 		// a source disabled or deleted mid-run keeps its open jobs.
@@ -262,6 +271,13 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 		stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
 
 		if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {
+			return err
+		}
+
+		// A closed job's ads are no longer known: if one is listed again, the
+		// crawler opens it and it is saved as a new job. Deleted before the
+		// update below, while the stale subquery still finds these jobs.
+		if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.SourceListing{}).Error; err != nil {
 			return err
 		}
 
