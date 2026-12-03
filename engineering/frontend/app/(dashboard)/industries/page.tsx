@@ -4,6 +4,7 @@ const SLSIC_REFERENCE_URL = "https://www.statistics.gov.lk/Resource/en/LabourFor
 
 import { useMemo } from "react";
 import BackLink from "@/components/shared/BackLink";
+import AIFooter from "@/components/shared/AIFooter";
 import ClassificationHierarchyPicker from "@/components/analysis/ClassificationHierarchyPicker";
 import AnalysisHeaderBar from "@/components/analysis/AnalysisHeaderBar";
 import AnalysisBreakdownSection from "@/components/analysis/AnalysisBreakdownSection";
@@ -110,7 +111,8 @@ export default function IndustryAnalysisPage() {
     LEVEL_LABELS[LEVELS[Math.min(deepestLevelIndex + 1, MAX_LEVELS - 1)]];
 
   return (
-    <div className="px-4 md:px-8 py-2 md:py-4 space-y-6 w-full pb-20">
+    <div className="flex flex-col min-h-full w-full">
+      <div className="flex-1 px-4 md:px-8 py-2 md:py-4 space-y-6">
       <BackLink href="/" />
 
       <div>
@@ -179,6 +181,8 @@ export default function IndustryAnalysisPage() {
           />
         </div>
       )}
+      </div>
+      <AIFooter />
     </div>
   );
 }
