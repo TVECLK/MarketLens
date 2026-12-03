@@ -275,7 +275,7 @@ func TestNew_RegistersTools(t *testing.T) {
 		"get_all_skills_by_occupation", "get_top_hiring_employers_by_occupation", "get_vacancy_trend",
 		"get_vacancy_total", "get_occupations_by_date_range", "get_industries_by_date_range",
 		// newspaper upload
-		"select_manual_source", "submit_newspaper_vacancies",
+		"start_newspaper_upload", "select_manual_source", "submit_newspaper_vacancies", "finish_newspaper_upload",
 	}
 
 	server := New(context.Background(), service.NewServices(repositories.NewStore(nil)), nil)
@@ -323,7 +323,7 @@ func TestNew_Instructions(t *testing.T) {
 	instructions := session.InitializeResult().Instructions
 	for _, name := range []string{
 		"get_hierarchy_children", "get_major_groups", "get_industry_sectors",
-		"select_manual_source", "submit_newspaper_vacancies",
+		"start_newspaper_upload", "select_manual_source", "submit_newspaper_vacancies", "finish_newspaper_upload",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !strings.Contains(instructions, name) {
