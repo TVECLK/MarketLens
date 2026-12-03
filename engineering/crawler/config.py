@@ -19,6 +19,12 @@ BATCH_SIZE = 10
 # take a few hundred MB, so keep this low on memory-limited hosts.
 CRAWL_CONCURRENCY = int(os.getenv("CRAWL_CONCURRENCY") or "2")
 
+# Chromium never gives back all the memory a page used, so over thousands of
+# pages a long crawl keeps growing until the container is OOM-killed. The
+# browser crawlers (ikman, governmentjobs) start a fresh browser session after
+# this many pages, which frees what the old one held.
+BROWSER_RECYCLE_AFTER = int(os.getenv("BROWSER_RECYCLE_AFTER") or "200")
+
 # Whether the crawlers of the active sources run in parallel or one after another.
 RUN_CRAWLERS_CONCURRENTLY = (
     _getenv("RUN_CRAWLERS_CONCURRENTLY", "true").lower() == "true"
