@@ -71,6 +71,9 @@ func TestMarkListingsSeen_Rejected(t *testing.T) {
 		source     string
 		ids        []string
 		wantStatus int
+		// wantCause: the database error is kept in Cause for the log, and
+		// left out of Message, which is sent to the client.
+		wantCause bool
 	}{
 		{name: "empty list", runID: 200, source: "Ikman", ids: nil, wantStatus: http.StatusBadRequest},
 		{name: "too many ids", runID: 200, source: "Ikman", ids: make([]string, ingestion.MaxSeenIDs+1), wantStatus: http.StatusBadRequest},
@@ -107,6 +110,7 @@ func TestMarkListingsSeen_Rejected(t *testing.T) {
 				}
 			},
 			runID: 200, source: "Ikman", ids: []string{"ad-1"}, wantStatus: http.StatusServiceUnavailable,
+			wantCause: true,
 		},
 	}
 
@@ -126,6 +130,13 @@ func TestMarkListingsSeen_Rejected(t *testing.T) {
 			}
 			if seenErr.StatusCode != tt.wantStatus {
 				t.Errorf("want status %d, got %d (%s)", tt.wantStatus, seenErr.StatusCode, seenErr.Message)
+			}
+			if tt.wantCause {
+				if seenErr.Cause == nil {
+					t.Error("want the database error kept in Cause")
+				} else if strings.Contains(seenErr.Message, seenErr.Cause.Error()) {
+					t.Errorf("client message must not contain the database error, got %q", seenErr.Message)
+				}
 			}
 		})
 	}

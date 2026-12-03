@@ -97,7 +97,7 @@ func (h *Handler) MarkListingsSeenHandler(c *gin.Context) {
 	if err != nil {
 		var seenErr *ingestion.SeenError
 		if errors.As(err, &seenErr) {
-			respondError(c, seenErr.StatusCode, seenErr.Message, nil)
+			respondError(c, seenErr.StatusCode, seenErr.Message, seenErr.Cause)
 			return
 		}
 		respondError(c, http.StatusInternalServerError, "Failed to mark listings seen", err)
@@ -130,6 +130,10 @@ func (h *Handler) ReconcileStaleVacanciesHandler(c *gin.Context) {
 		return
 	}
 	if err != nil {
+		if errors.Is(err, repositories.ErrRunNotRunning) {
+			respondError(c, http.StatusConflict, "crawler run is not RUNNING; nothing was reconciled", err)
+			return
+		}
 		respondRepoError(c, "Global snapshot reconciliation sweeping routine failed", err)
 		return
 	}

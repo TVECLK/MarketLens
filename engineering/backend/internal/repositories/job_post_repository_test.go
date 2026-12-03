@@ -592,8 +592,12 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			for label, id := range jobs {
 				endDate := loadMeta(t, db, id).EndDate
 				lshRows := countRows(t, db, &models.LshIndex{}, "job_post_id = ?", id)
+				listingRows := countRows(t, db, &models.SourceListing{}, "job_post_id = ?", id)
 
 				if expired[label] {
+					if listingRows != 0 {
+						t.Errorf("%s: expected its listing rows to be removed, got %d", label, listingRows)
+					}
 					if endDate == nil {
 						t.Errorf("%s: expected the job to be expired", label)
 					} else if sharedEndDate == nil {
@@ -613,6 +617,9 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 				}
 				if lshRows != 1 {
 					t.Errorf("%s: expected its LSH rows to be kept, got %d", label, lshRows)
+				}
+				if listingRows != 1 {
+					t.Errorf("%s: expected its listing row to be kept, got %d", label, listingRows)
 				}
 			}
 		})

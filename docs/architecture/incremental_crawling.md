@@ -82,9 +82,10 @@ Why a separate table instead of an `external_id` column on `meta_data`:
   ad would then come back as unknown and be scraped again every day. Common cases are an
   agency posting the same ikman ad for several cities, and one job listed on both topjobs
   and ikman.
-- **Rows are only inserted and deleted, never updated.** A row is inserted when its job is
-  saved or merged, and deleted when reconciliation closes that job. Nothing updates rows
-  daily, so there are no dead row versions for vacuum to clean up.
+- **Rows are almost never updated.** A row is inserted when its job is saved or merged,
+  and deleted when reconciliation closes that job. A row is updated only in the rare case
+  where an ad comes back while its old row still points at a closed job. Nothing updates
+  rows daily, so there are almost no dead row versions for vacuum to clean up.
 - **The size stays steady.** About 500 new ads come in per day and about 500 closed ones go
   out.
 
@@ -192,11 +193,13 @@ Files:
 ## 6. Backend: reconciliation
 
 Reconciliation still closes every open job whose `crawler_run_id` is not the current run.
-Two things are added in `ReconcileStaleVacancies`
-(`internal/repositories/job_post_repository.go`).
+Incremental crawling does not need any change here to work: the seen endpoint already
+treats an ad on a closed job as unknown, and batch-save moves an existing listing row to
+the new job. Two improvements are added anyway in `ReconcileStaleVacancies`
+(`internal/repositories/job_post_repository.go`):
 
-1. **Delete the closed jobs' listing rows.** This goes in the same transaction, next to the
-   existing `lsh_index` delete:
+1. **Delete the closed jobs' listing rows**, in the same transaction, next to the existing
+   `lsh_index` delete:
 
     ```go
     if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.SourceListing{}).Error; err != nil {
@@ -204,27 +207,17 @@ Two things are added in `ReconcileStaleVacancies`
     }
     ```
 
-    This keeps the table at about the number of live ads. It also makes an ad that returns
-    after being closed count as unknown.
+    This keeps the table at about the number of live ads (~15k rows) instead of keeping a
+    row for every ad ever seen (~180k rows a year).
 
-2. **A safety limit for crawler runs.** Before closing anything for a source, count its open
-   jobs and the ones that would close. If more than `RECONCILE_MAX_CLOSE_RATIO` (default
-   0.2) would close, and the source has at least 50 open jobs, skip that source. Its jobs
-   stay open and the response names it:
+2. **Require the run to be RUNNING.** With check-in, the run ID is the only thing that
+   keeps a known ad's job open, so reconciling with a finished or wrong run would close
+   jobs that are still listed (and delete their listing rows, forcing a re-scrape). A run
+   that is COMPLETED or FAILED is rejected with `409`, and nothing is closed. An unknown
+   run is still `404`. Both callers already reconcile before closing their run: the
+   crawler's `_finalize_run` and the manual newspaper upload.
 
-    ```json
-    { "closed": 312, "skipped_sources": [{"source": "ikman", "would_close": 8420, "open": 9910}] }
-    ```
-
-    A normal day closes about 3% of a source's jobs (ads stay listed for about a month). A
-    much larger share means the check-in or the listing pages failed without anyone
-    noticing. The limit applies only to `POST /crawler/jobs/reconcile`. The manual newspaper
-    upload (`mcpserver/tools_manual_upload.go`) calls the same function without the limit,
-    because a new newspaper edition can legitimately replace most of its jobs.
-
-The crawler's `_finalize_run` (`crawler/utils/crawler_run_manager.py`) reads
-`skipped_sources` and adds them to the failure email, so an admin can look into it. The
-run is still marked COMPLETED.
+The endpoint's request and success response are otherwise unchanged.
 
 ## 7. Crawler: shared flow
 
@@ -287,8 +280,10 @@ Details:
   failure-ratio check still applies to the ads that were opened.
 - **`RawJobInput`** (`models/raw_job.py`) gets `external_id: Optional[str] = None`.
 - **`config.py`** gets `CHECKIN_CHUNK_SIZE` (default 500) and `FORCE_FULL_CRAWL` (default
-  false). When `FORCE_FULL_CRAWL` is set, check-in is skipped and every listed ad is opened,
-  for example after a parser fix. Batch-save's fast path keeps that cheap on the backend.
+  false). When `FORCE_FULL_CRAWL` is set, check-in is skipped and every listed ad is opened.
+  This checks that every listed ad is stored; it does **not** update stored content.
+  Batch-save's fast path only stamps the run for an ad it already has and drops the newly
+  scraped fields, so a parser fix applies only to ads saved after it.
 - **Logging.** The per-crawler summary in `CrawlerManager._run_crawler` adds listed, known
   and new to the existing attempted, failed and usable counts.
 
@@ -324,13 +319,15 @@ Notes per crawler:
 
 ## 9. Edge cases
 
-Every failure leaves the crawl incomplete or the jobs open; none of them closes a live job.
+Every failure the crawler can see leaves the crawl incomplete or the jobs open, so none of
+them closes a live job. A failure it cannot see (a site that silently returns fewer ads)
+does close the missed jobs, as it does today.
 
 | Case | What happens |
 |---|---|
 | A listing page fails to load | `_mark_page_failure`, as today. The crawl is incomplete, so reconciliation skips the source. |
 | A check-in chunk fails after retries | `_mark_page_failure`. The crawl is incomplete, so no known ad is closed. |
-| Check-in or listing pages fail silently (e.g. the site returns half its ads) | The reconciliation safety limit skips the source if more than 20% of its jobs would close, and the email names it. |
+| Check-in or listing pages fail silently (e.g. the site returns half its ads) | Not detected: the missed ads' jobs close, and they are saved again as new jobs on the next good run. The same risk exists today. A safety limit was considered and left out (see §12). |
 | Batch-save fails for a new ad | No listing row is written, so the next run reports the ad as unknown and scrapes it again. |
 | The crawl crashes after check-in | Reconciliation runs only for crawlers that completed, so nothing is closed. The next run checks in again. |
 | A crawl is re-run, or batch-save is retried | The fast path finds the listing row and only stamps the run. No duplicate job is created. |
@@ -380,9 +377,8 @@ keeps them open and closes the rest.
   creating a second job.
 - Batch-save: a job without `external_id` behaves exactly as today.
 - Reconciliation: after a run that only checks ads in, those jobs stay open, unlisted jobs
-  close, and their listing rows are deleted.
-- Reconciliation: the safety limit skips a source over the ratio, and the manual-upload
-  path ignores the limit.
+  close, and their listing rows are deleted. A COMPLETED or FAILED run is rejected and
+  closes nothing.
 
 **Crawler**
 
@@ -403,7 +399,8 @@ that the number of open jobs per source stays about the same between the two run
 | Topic | Decision | Reason |
 |---|---|---|
 | Where site IDs live | `source_listing` table, many IDs to one job | A column on `meta_data` cannot hold merged ads, which would then be scraped every day |
-| Listing table size | Insert-only. Rows are deleted when their job closes | Stays at about 15k rows, with no daily update churn |
+| Listing table size | Rows are written by batch-save and deleted when their job closes | Stays at about 15k rows; not needed for correctness, only for size |
+| Reconciliation safety limit | Not added | It cannot tell a real mass removal from a silent failure, and a skipped source stays skipped until someone steps in. The crawl-incomplete rules already cover visible failures |
 | Closed ad listed again | Saved as a new job | Keeps vacancy durations accurate; no conflict with the primary key |
 | When a job closes | On the first successful run that does not list it, as today | No grace period |
 | `last_seen_at` | Not added | Not needed: `crawler_run_id` already records the last run that saw a job |
