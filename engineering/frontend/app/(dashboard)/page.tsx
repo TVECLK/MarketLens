@@ -7,6 +7,7 @@ import type { DashboardSection } from "@/types/dashboard";
 import VacancyTrendChart from "@/components/dashboard/VacancyTrendChart";
 import OccupationDistributionChart from "@/components/dashboard/OccupationDistributionChart";
 import IndustryDistributionChart from "@/components/dashboard/IndustryDistributionChart";
+import AIFooter from "@/components/shared/AIFooter";
 
 export default function DashboardPage() {
   const { fromDate, toDate } = useDateRange();
@@ -46,7 +47,8 @@ export default function DashboardPage() {
   );
 
   return (
-    <div className="p-4 md:p-8 space-y-6 md:space-y-8 w-full pb-20">
+    <>
+    <div className="p-4 md:p-8 space-y-6 md:space-y-8 w-full pb-12">
       {isError && (
         <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-bold px-4 py-3 rounded-md">
           Failed to load dashboard data
@@ -77,6 +79,9 @@ export default function DashboardPage() {
         isError={sectionFailed("by_industry")}
         linkHref={`/industries?from=${fromDate}&to=${toDate}`}
       />
+
     </div>
+    <AIFooter />
+    </>
   );
 }
