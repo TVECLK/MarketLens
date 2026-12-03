@@ -1,0 +1,57 @@
+# Crawler image for Choreo (run as a Scheduled Task component).
+#
+# Differences from Dockerfile.crawler:
+#   - runs as a non-root user with a numeric UID in 10000-20000 (Choreo's
+#     CKV_CHOREO_1 check);
+#   - Playwright's Chromium is installed in a shared folder instead of
+#     /root/.cache, so the non-root user can run it;
+#   - everything the crawler writes at runtime (HOME, crawl4ai's data folder,
+#     temp files) goes to /tmp, because Choreo mounts the rest of the
+#     filesystem read-only.
+#
+# Settings (BACKEND_URL, THUNDER_*) come from environment variables, which
+# Choreo scheduled tasks support. See .env.example.
+FROM python:3.11-slim
+
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+# Tesseract (with Sinhala and Tamil) for OCR of job-ad images.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr \
+    tesseract-ocr-sin \
+    tesseract-ocr-tam \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# Chromium plus the system libraries it needs, into PLAYWRIGHT_BROWSERS_PATH,
+# readable by every user.
+RUN playwright install --with-deps chromium && \
+    chmod -R a+rX /ms-playwright && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY . .
+
+# Choreo requires a non-root user with a UID between 10000 and 20000, set as
+# a number in the USER instruction.
+RUN groupadd --gid 10014 choreo && \
+    useradd --uid 10014 --gid 10014 --no-create-home --shell /usr/sbin/nologin choreouser
+
+# /tmp is the only writable path on Choreo. Chromium and crawl4ai write under
+# HOME (crawl4ai creates ~/.crawl4ai on import), so point both there.
+ENV HOME=/tmp \
+    CRAWL4AI_BASE_DIRECTORY=/tmp \
+    CRAWL4AI_NO_CLOUD_NOTICE=1
+
+USER 10014
+
+# Runs one crawl and exits: 0 on success (or nothing to crawl), 1 on failure,
+# which Choreo's scheduler reports as a failed run.
+CMD ["python", "main.py"]
