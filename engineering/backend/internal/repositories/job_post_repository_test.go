@@ -108,7 +108,7 @@ func TestStore_SaveOneJob_PersistsJobWithLookupsAndLshRecords(t *testing.T) {
 		{BucketKey: "bucket_b", BandNo: 1},
 	}
 
-	if err := store.SaveOneJob(context.Background(), job, lsh); err != nil {
+	if err := store.SaveOneJob(context.Background(), job, lsh, ""); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if job.ID == 0 {
@@ -160,10 +160,10 @@ func TestStore_SaveOneJob_ReusesExistingLookupRows(t *testing.T) {
 	seedProvince(t, db, "Western")
 	seedSource(t, db, "Rooster")
 
-	if err := store.SaveOneJob(context.Background(), newJobToSave("First"), nil); err != nil {
+	if err := store.SaveOneJob(context.Background(), newJobToSave("First"), nil, ""); err != nil {
 		t.Fatalf("unexpected error saving first job: %v", err)
 	}
-	if err := store.SaveOneJob(context.Background(), newJobToSave("Second"), nil); err != nil {
+	if err := store.SaveOneJob(context.Background(), newJobToSave("Second"), nil, ""); err != nil {
 		t.Fatalf("unexpected error saving second job: %v", err)
 	}
 
@@ -326,7 +326,7 @@ func TestStore_SaveOneJob(t *testing.T) {
 				tt.modify(job)
 			}
 
-			err := store.SaveOneJob(context.Background(), job, tt.lshRecords)
+			err := store.SaveOneJob(context.Background(), job, tt.lshRecords, "")
 			wantFailure := tt.wantErr != nil || tt.wantErrText != ""
 			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
 				t.Fatalf("expected error %v, got %v", tt.wantErr, err)
@@ -398,7 +398,7 @@ func TestStore_UpdateDuplicateJob(t *testing.T) {
 			if tt.target != "" {
 				targetID = jobs[tt.target]
 			}
-			if err := store.UpdateDuplicateJob(context.Background(), targetID, newRunID); err != nil {
+			if err := store.UpdateDuplicateJob(context.Background(), targetID, newRunID, sourceID, ""); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 

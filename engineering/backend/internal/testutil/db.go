@@ -89,5 +89,6 @@ func migrateAll(db *gorm.DB) error {
 		&models.JobPost{},
 		&models.JobMetaData{},
 		&models.LshIndex{},
+		&models.SourceListing{},
 	)
 }

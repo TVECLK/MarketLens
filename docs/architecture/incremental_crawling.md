@@ -110,10 +110,14 @@ manual uploads through MCP keep working.
    check or LLM call runs. This makes a repeated batch-save harmless, for example after a
    crawl crash or a retried request.
 3. **New job.** `SaveOneJob` inserts the listing row inside its existing transaction, after
-   the job insert: `INSERT … ON CONFLICT (source_id, external_id) DO NOTHING`.
-4. **Merged into an existing job.** `UpdateDuplicateJob` also inserts a listing row that
-   points at the matched job, with the same `ON CONFLICT DO NOTHING`. Next time, the seen
-   endpoint will know this ad.
+   the job insert:
+   `INSERT … ON CONFLICT (source_id, external_id) DO UPDATE SET job_post_id = excluded.job_post_id`.
+   The fast path has already handled an ad whose listed job is open, so a conflict here
+   means the existing row points at a closed job. Pointing it at the new job keeps the ad
+   known.
+4. **Merged into an existing job.** `UpdateDuplicateJob` also writes a listing row that
+   points at the matched job, with the same upsert. Next time, the seen endpoint will know
+   this ad.
 
 No change is needed for a closed job's ad that appears again. Reconciliation deletes the
 listing row when it closes the job (see §6), so the returning ad is unknown, is scraped,

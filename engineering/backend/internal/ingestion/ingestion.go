@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"marketlens-go-backend/internal/llm"
 	"marketlens-go-backend/internal/models"
@@ -139,6 +140,17 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 
+		externalID := strings.TrimSpace(raw.ExternalID)
+		if utf8.RuneCountInString(externalID) > maxExternalIDLength {
+			log.Printf("ingestion: job %s rejected: external_id is too long", raw.JobID)
+			failures = append(failures, FailedJob{
+				JobID:      raw.JobID,
+				StatusCode: http.StatusBadRequest,
+				Error:      fmt.Sprintf("external_id is longer than %d characters", maxExternalIDLength),
+			})
+			continue
+		}
+
 		// ids start at 1, so a missing crawler_run_id (decoded as 0) is
 		// rejected here without a database lookup.
 		if raw.CrawlerRunID == 0 {
@@ -184,13 +196,26 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 				}
 			}
 		}
-		if check != nil {
+		if check.failure != nil {
 			failures = append(failures, FailedJob{
 				JobID:      raw.JobID,
-				StatusCode: check.StatusCode,
-				Error:      check.Error,
+				StatusCode: check.failure.StatusCode,
+				Error:      check.failure.Error,
 			})
 			continue
+		}
+
+		// An ad already stored as an open job only needs this run's id: no
+		// dedup, no LLM. This makes a repeated save of the same ad harmless.
+		if externalID != "" {
+			restamped, err := s.jobPosts.RestampListedJob(ctx, check.id, externalID, raw.CrawlerRunID)
+			if err != nil {
+				failures = append(failures, saveFailure(raw.JobID, fmt.Errorf("updating listed job: %w", err)))
+				continue
+			}
+			if restamped {
+				continue
+			}
 		}
 
 		// hasUsableText passed above, so this only fails if the two ever
@@ -292,6 +317,17 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 	}
 
 	return failures
+}
+
+// saveFailure reports a failed database write for a job: 422 if the
+// repository marked it permanent (it would fail the same way on a retry),
+// otherwise 503 so the crawler retries it.
+func saveFailure(jobID string, err error) FailedJob {
+	statusCode := http.StatusServiceUnavailable
+	if errors.Is(err, repositories.ErrPermanentSaveFailure) {
+		statusCode = http.StatusUnprocessableEntity
+	}
+	return FailedJob{JobID: jobID, StatusCode: statusCode, Error: err.Error()}
 }
 
 // checkCrawlerRun reports why jobs for the crawler run must be rejected, or

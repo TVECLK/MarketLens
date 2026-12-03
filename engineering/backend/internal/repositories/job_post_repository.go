@@ -55,6 +55,36 @@ func (r *Store) GetJobsByBucketKeys(ctx context.Context, bucketKeys []string) ([
 	return jobs, nil
 }
 
+// upsertListing records that the ad externalID on sourceID is stored as
+// jobPostID. If the ad is already listed, the row is pointed at jobPostID:
+// callers try RestampListedJob first, so an existing row here points at a
+// job that has since closed, and the ad now belongs to the new one.
+func upsertListing(tx *gorm.DB, sourceID uint, externalID string, jobPostID uint) error {
+	listing := models.SourceListing{SourceID: sourceID, ExternalID: externalID, JobPostID: jobPostID}
+	return tx.Omit("Source", "JobPost").Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "source_id"}, {Name: "external_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"job_post_id"}),
+	}).Create(&listing).Error
+}
+
+// RestampListedJob is the fast path for an ad that is already stored: if the
+// ad externalID on sourceID is listed and its job is still open, it sets that
+// job's crawler_run_id and reports true. It reports false, with nothing
+// changed, if the ad is not listed or its job has closed.
+func (r *Store) RestampListedJob(ctx context.Context, sourceID uint, externalID string, crawlerRunID uint) (bool, error) {
+	listed := r.db.WithContext(ctx).Model(&models.SourceListing{}).
+		Select("job_post_id").
+		Where("source_id = ? AND external_id = ?", sourceID, externalID)
+
+	result := r.db.WithContext(ctx).Table("meta_data").
+		Where("job_post_id IN (?) AND end_date IS NULL", listed).
+		Update("crawler_run_id", crawlerRunID)
+	if result.Error != nil {
+		return false, wrapSaveErr(result.Error, "listed job update failed")
+	}
+	return result.RowsAffected > 0, nil
+}
+
 // SaveOneJob persists a single new job — employer/job_type/skills
 // FirstOrCreate lookups, geo and source lookups, ai_version FirstOrCreate,
 // the job itself, then its LSH records keyed off the job's real DB id —
@@ -194,6 +224,12 @@ func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 			}
 		}
 
+		if externalID != "" && job.MetaData.SourceID != nil {
+			if err := upsertListing(tx, *job.MetaData.SourceID, externalID, job.ID); err != nil {
+				return wrapSaveErr(err, "source_listing insert failed")
+			}
+		}
+
 		return nil
 	})
 }
@@ -222,6 +258,11 @@ func (r *Store) updateDuplicateJob(ctx context.Context, jobPostID uint, crawlerR
 			Where("job_post_id = ?", jobPostID).
 			Update("crawler_run_id", crawlerRunID).Error; err != nil {
 			return wrapSaveErr(err, "duplicate job update failed")
+		}
+		if externalID != "" {
+			if err := upsertListing(tx, sourceID, externalID, jobPostID); err != nil {
+				return wrapSaveErr(err, "source_listing insert failed")
+			}
 		}
 		return nil
 	})

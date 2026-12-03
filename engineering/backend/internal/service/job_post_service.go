@@ -19,8 +19,8 @@ func (s *JobPostService) GetJobsByBucketKeys(ctx context.Context, bucketKeys []s
 	return s.store.GetJobsByBucketKeys(ctx, bucketKeys)
 }
 
-func (s *JobPostService) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
-	return s.store.SaveOneJob(ctx, job, lshIndexRecords)
+func (s *JobPostService) RestampListedJob(ctx context.Context, sourceID uint, externalID string, crawlerRunID uint) (bool, error) {
+	return s.store.RestampListedJob(ctx, sourceID, externalID, crawlerRunID)
 }
 
 // SaveOneJobInSession saves a job for a newspaper upload session, only if that
