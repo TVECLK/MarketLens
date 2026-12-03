@@ -201,7 +201,7 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 		}
 
 		// An ad already stored as an open job only needs this run's id: no
-		// dedup, no LLM. This makes a repeated save of the same ad harmless.
+		// dedup, no LLM. This makes a repeated save of the same ad cheap.
 		if externalID != "" {
 			restamped, err := s.jobPosts.RestampListedJob(ctx, check.id, externalID, raw.CrawlerRunID)
 			if err != nil {

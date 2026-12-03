@@ -2,6 +2,7 @@ package repositories_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"gorm.io/gorm"
@@ -257,5 +258,142 @@ func TestSourceListing_DeletedWithItsJob(t *testing.T) {
 	}
 	if n := countRows(t, db, &models.SourceListing{}, ""); n != 0 {
 		t.Errorf("want the listing deleted with its job, got %d row(s)", n)
+	}
+}
+
+// ---------- Repeated and concurrent saves of one ad ----------
+
+// newListedJobToSave is newJobToSave stamped with crawlerRunID, as ingestion
+// builds it.
+func newListedJobToSave(role string, crawlerRunID uint) *models.JobPost {
+	job := newJobToSave(role)
+	job.MetaData.CrawlerRunID = &crawlerRunID
+	return job
+}
+
+// Two requests for one ad can both miss RestampListedJob before either
+// commits. The later SaveOneJob must then find the earlier one's job rather
+// than insert a second.
+func TestStore_SaveOneJob_AdAlreadyListedIsNotSavedAgain(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	store := repositories.NewStore(db)
+	seedProvince(t, db, "Western")
+	sourceID := seedSource(t, db, "Rooster")
+	firstRunID := seedCrawlerRun(t, db)
+	secondRunID := seedCrawlerRun(t, db)
+
+	first := newListedJobToSave("Engineer", firstRunID)
+	if err := store.SaveOneJob(context.Background(), first, nil, "ad-1"); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	second := newListedJobToSave("Engineer", secondRunID)
+	if err := store.SaveOneJob(context.Background(), second, nil, "ad-1"); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+
+	if n := countRows(t, db, &models.JobPost{}, ""); n != 1 {
+		t.Fatalf("want 1 job after saving one ad twice, got %d", n)
+	}
+	if second.ID != 0 {
+		t.Errorf("want the second job left unsaved (id 0), got id %d", second.ID)
+	}
+	if got := listedJobID(t, db, sourceID, "ad-1"); got != first.ID {
+		t.Errorf("want the ad still listed as job %d, got %d", first.ID, got)
+	}
+	if run := loadMeta(t, db, first.ID).CrawlerRunID; run == nil || *run != secondRunID {
+		t.Errorf("want the listed job re-stamped with run %d, got %v", secondRunID, run)
+	}
+}
+
+// The same race with the saves truly concurrent: however they interleave,
+// one ad is one open job.
+func TestStore_SaveOneJob_ConcurrentSavesOfOneAdInsertOneJob(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	store := repositories.NewStore(db)
+	seedProvince(t, db, "Western")
+	sourceID := seedSource(t, db, "Rooster")
+	runID := seedCrawlerRun(t, db)
+
+	const saves = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, saves)
+	start := make(chan struct{})
+	for i := 0; i < saves; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- store.SaveOneJob(context.Background(), newListedJobToSave("Engineer", runID), nil, "ad-1")
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	if n := countRows(t, db, &models.JobMetaData{}, "end_date IS NULL"); n != 1 {
+		t.Fatalf("want 1 open job after %d concurrent saves of one ad, got %d", saves, n)
+	}
+	var job models.JobPost
+	if err := db.First(&job).Error; err != nil {
+		t.Fatalf("loading job: %v", err)
+	}
+	if got := listedJobID(t, db, sourceID, "ad-1"); got != job.ID {
+		t.Errorf("want the ad listed as job %d, got %d", job.ID, got)
+	}
+}
+
+// A save and a merge of one ad can race the same way: the merge's duplicate
+// check ran before the save committed. The merge must leave the ad on the
+// saved job, or that job would stay open with no ad pointing at it.
+func TestStore_UpdateDuplicateJob_AdListedOnAnotherOpenJob(t *testing.T) {
+	tests := []struct {
+		name string
+		// closeListed ends the listed job first, as when an ad comes back
+		// after reconciliation closed its job (and kept the row, say).
+		closeListed bool
+		wantOnMatch bool
+	}{
+		{name: "open listed job keeps the ad and is re-stamped"},
+		{name: "ad listed on a closed job moves to the matched job", closeListed: true, wantOnMatch: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := testutil.SetupTestDB(t)
+			store := repositories.NewStore(db)
+			sourceID := seedSource(t, db, "Ikman")
+			oldRunID := seedCrawlerRun(t, db)
+			newRunID := seedCrawlerRun(t, db)
+
+			listedID := seedActiveJob(t, db, "listed", 1, &sourceID, &oldRunID)
+			matchedID := seedActiveJob(t, db, "matched", 1, &sourceID, &oldRunID)
+			seedListing(t, db, sourceID, "ad-1", listedID)
+			if tt.closeListed {
+				endJob(t, db, listedID)
+			}
+
+			if err := store.UpdateDuplicateJob(context.Background(), matchedID, newRunID, sourceID, "ad-1"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			wantListed, wantStamped, wantUntouched := listedID, listedID, matchedID
+			if tt.wantOnMatch {
+				wantListed, wantStamped, wantUntouched = matchedID, matchedID, listedID
+			}
+			if got := listedJobID(t, db, sourceID, "ad-1"); got != wantListed {
+				t.Errorf("want the ad listed as job %d, got %d", wantListed, got)
+			}
+			if run := loadMeta(t, db, wantStamped).CrawlerRunID; run == nil || *run != newRunID {
+				t.Errorf("want job %d re-stamped with run %d, got %v", wantStamped, newRunID, run)
+			}
+			if run := loadMeta(t, db, wantUntouched).CrawlerRunID; run == nil || *run != oldRunID {
+				t.Errorf("want job %d left on run %d, got %v", wantUntouched, oldRunID, run)
+			}
+		})
 	}
 }
