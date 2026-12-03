@@ -72,6 +72,41 @@ func (h *Handler) BatchSaveJobsHandler(c *gin.Context) {
 	c.JSON(http.StatusOK, batchSaveJobsResponse{Message: "Batch processed", Submitted: len(rawJobs), FailedCount: len(failedJobs), FailedJobs: toFailedJobOutputs(failedJobs)})
 }
 
+type markListingsSeenInput struct {
+	CrawlerRunID uint     `json:"crawler_run_id"`
+	Source       string   `json:"source"`
+	ExternalIDs  []string `json:"external_ids"`
+}
+
+type markListingsSeenResponse struct {
+	Known      int      `json:"known"`
+	UnknownIDs []string `json:"unknown_ids"`
+}
+
+// MarkListingsSeenHandler is the crawler's check-in: it marks the ads of a
+// listing sweep that are already stored as seen in this run, and answers
+// with the ids the crawler still has to open and batch-save.
+func (h *Handler) MarkListingsSeenHandler(c *gin.Context) {
+	var in markListingsSeenInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		respondError(c, http.StatusBadRequest, "Invalid request body", err)
+		return
+	}
+
+	result, err := h.ingestion.MarkListingsSeen(c.Request.Context(), in.CrawlerRunID, in.Source, in.ExternalIDs)
+	if err != nil {
+		var seenErr *ingestion.SeenError
+		if errors.As(err, &seenErr) {
+			respondError(c, seenErr.StatusCode, seenErr.Message, nil)
+			return
+		}
+		respondError(c, http.StatusInternalServerError, "Failed to mark listings seen", err)
+		return
+	}
+
+	c.JSON(http.StatusOK, markListingsSeenResponse{Known: result.Known, UnknownIDs: result.UnknownIDs})
+}
+
 type reconcileStaleVacanciesInput struct {
 	CrawlerRunID uint     `json:"crawler_run_id" binding:"required"`
 	Sources      []string `json:"sources"        binding:"required,min=1"`

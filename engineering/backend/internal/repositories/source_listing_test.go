@@ -168,6 +168,82 @@ func TestStore_UpdateDuplicateJob_RecordsListing(t *testing.T) {
 	}
 }
 
+// ---------- MarkListingsSeen ----------
+
+func TestStore_MarkListingsSeen(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	store := repositories.NewStore(db)
+	sourceID := seedSource(t, db, "Ikman")
+	otherSourceID := seedSource(t, db, "TopJobs")
+	oldRunID := seedCrawlerRun(t, db)
+	newRunID := seedCrawlerRun(t, db)
+
+	jobs := map[string]uint{
+		"open":      seedActiveJob(t, db, "open", 1, &sourceID, &oldRunID),
+		"merged":    seedActiveJob(t, db, "merged", 1, &sourceID, &oldRunID),
+		"closed":    seedActiveJob(t, db, "closed", 1, &sourceID, &oldRunID),
+		"other":     seedActiveJob(t, db, "other", 1, &otherSourceID, &oldRunID),
+		"not-asked": seedActiveJob(t, db, "not-asked", 1, &sourceID, &oldRunID),
+	}
+	endJob(t, db, jobs["closed"])
+	seedListing(t, db, sourceID, "ad-open", jobs["open"])
+	// Two ads merged into one job.
+	seedListing(t, db, sourceID, "ad-merged-1", jobs["merged"])
+	seedListing(t, db, sourceID, "ad-merged-2", jobs["merged"])
+	seedListing(t, db, sourceID, "ad-closed", jobs["closed"])
+	// The same id on another source must not match.
+	seedListing(t, db, otherSourceID, "ad-other", jobs["other"])
+	seedListing(t, db, sourceID, "ad-not-asked", jobs["not-asked"])
+
+	found, err := store.MarkListingsSeen(context.Background(), newRunID, sourceID,
+		[]string{"ad-open", "ad-merged-1", "ad-merged-2", "ad-closed", "ad-other", "ad-new"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	gotFound := map[string]bool{}
+	for _, id := range found {
+		gotFound[id] = true
+	}
+	wantFound := map[string]bool{"ad-open": true, "ad-merged-1": true, "ad-merged-2": true}
+	if len(gotFound) != len(wantFound) || len(found) != len(wantFound) {
+		t.Errorf("want found %v, got %v", wantFound, found)
+	}
+	for id := range wantFound {
+		if !gotFound[id] {
+			t.Errorf("want %q found, got %v", id, found)
+		}
+	}
+
+	wantRun := map[string]uint{
+		"open":      newRunID,
+		"merged":    newRunID,
+		"closed":    oldRunID,
+		"other":     oldRunID,
+		"not-asked": oldRunID,
+	}
+	for label, id := range jobs {
+		if run := loadMeta(t, db, id).CrawlerRunID; run == nil || *run != wantRun[label] {
+			t.Errorf("%s: want run %d, got %v", label, wantRun[label], run)
+		}
+	}
+}
+
+func TestStore_MarkListingsSeen_NothingListed(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	store := repositories.NewStore(db)
+	sourceID := seedSource(t, db, "Ikman")
+	runID := seedCrawlerRun(t, db)
+
+	found, err := store.MarkListingsSeen(context.Background(), runID, sourceID, []string{"ad-1", "ad-2"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(found) != 0 {
+		t.Errorf("want nothing found, got %v", found)
+	}
+}
+
 // ---------- Cascades ----------
 
 func TestSourceListing_DeletedWithItsJob(t *testing.T) {
