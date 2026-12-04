@@ -1,8 +1,0 @@
-version: 0.1
-endpoints:
-  - name: mcp
-    port: 9090
-    type: REST
-    networkVisibilities:
-      - Public
-    context: /
