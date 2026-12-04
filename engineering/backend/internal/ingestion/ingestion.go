@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"marketlens-go-backend/internal/llm"
 	"marketlens-go-backend/internal/models"
@@ -27,6 +28,17 @@ type RawJobInput struct {
 	Description  string
 	CrawlerRunID uint
 	Source       string
+	ExternalID   string
+}
+
+// maxExternalIDLength caps ExternalID, in characters.
+const maxExternalIDLength = 255
+
+// sourceCheck is the cached result of checkSource for one source name: the
+// source's id, or why its jobs must be rejected.
+type sourceCheck struct {
+	id      uint
+	failure *FailedJob
 }
 
 // tooLittleTextMessage is the error for a job whose text is shorter than
@@ -104,7 +116,7 @@ func NewIngestionService(
 func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInput) []FailedJob {
 	var failures []FailedJob
 	// A batch nearly always comes from one source, so look each name up once.
-	sourceChecks := make(map[string]*FailedJob)
+	sourceChecks := make(map[string]sourceCheck)
 	// Likewise a batch nearly always carries one crawler_run_id.
 	runChecks := make(map[uint]*FailedJob)
 
@@ -124,6 +136,17 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 				JobID:      raw.JobID,
 				StatusCode: http.StatusBadRequest,
 				Error:      tooLittleTextMessage,
+			})
+			continue
+		}
+
+		externalID := strings.TrimSpace(raw.ExternalID)
+		if utf8.RuneCountInString(externalID) > maxExternalIDLength {
+			log.Printf("ingestion: job %s rejected: external_id is too long", raw.JobID)
+			failures = append(failures, FailedJob{
+				JobID:      raw.JobID,
+				StatusCode: http.StatusBadRequest,
+				Error:      fmt.Sprintf("external_id is longer than %d characters", maxExternalIDLength),
 			})
 			continue
 		}
@@ -164,17 +187,30 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 		check, cached := sourceChecks[raw.Source]
 		if !cached {
 			check = s.checkSource(ctx, raw.Source)
-			if check == nil || check.StatusCode != http.StatusServiceUnavailable {
+			if check.failure == nil || check.failure.StatusCode != http.StatusServiceUnavailable {
 				sourceChecks[raw.Source] = check
 			}
 		}
-		if check != nil {
+		if check.failure != nil {
 			failures = append(failures, FailedJob{
 				JobID:      raw.JobID,
-				StatusCode: check.StatusCode,
-				Error:      check.Error,
+				StatusCode: check.failure.StatusCode,
+				Error:      check.failure.Error,
 			})
 			continue
+		}
+
+		// An ad already stored as an open job only needs this run's id: no
+		// dedup, no LLM. This makes a repeated save of the same ad cheap.
+		if externalID != "" {
+			restamped, err := s.jobPosts.RestampListedJob(ctx, check.id, externalID, raw.CrawlerRunID)
+			if err != nil {
+				failures = append(failures, saveFailure(raw.JobID, fmt.Errorf("updating listed job: %w", err)))
+				continue
+			}
+			if restamped {
+				continue
+			}
 		}
 
 		// hasUsableText passed above, so this only fails if the two ever
@@ -200,16 +236,8 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 		if isDuplicate {
-			if err := s.jobPosts.UpdateDuplicateJob(ctx, matchedJobID, raw.CrawlerRunID); err != nil {
-				statusCode := http.StatusServiceUnavailable
-				if errors.Is(err, repositories.ErrPermanentSaveFailure) {
-					statusCode = http.StatusUnprocessableEntity
-				}
-				failures = append(failures, FailedJob{
-					JobID:      raw.JobID,
-					StatusCode: statusCode,
-					Error:      fmt.Sprintf("updating duplicate job: %v", err),
-				})
+			if err := s.jobPosts.UpdateDuplicateJob(ctx, matchedJobID, raw.CrawlerRunID, check.id, externalID); err != nil {
+				failures = append(failures, saveFailure(raw.JobID, fmt.Errorf("updating duplicate job: %w", err)))
 			}
 			continue
 		}
@@ -236,20 +264,23 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			})
 		}
 
-		if err := s.jobPosts.SaveOneJob(ctx, &jobPost, lshRecords); err != nil {
-			statusCode := http.StatusServiceUnavailable
-			if errors.Is(err, repositories.ErrPermanentSaveFailure) {
-				statusCode = http.StatusUnprocessableEntity
-			}
-			failures = append(failures, FailedJob{
-				JobID:      raw.JobID,
-				StatusCode: statusCode,
-				Error:      err.Error(),
-			})
+		if err := s.jobPosts.SaveOneJob(ctx, &jobPost, lshRecords, externalID); err != nil {
+			failures = append(failures, saveFailure(raw.JobID, err))
 		}
 	}
 
 	return failures
+}
+
+// saveFailure reports a failed database write for a job: 422 if the
+// repository marked it permanent (it would fail the same way on a retry),
+// otherwise 503 so the crawler retries it.
+func saveFailure(jobID string, err error) FailedJob {
+	statusCode := http.StatusServiceUnavailable
+	if errors.Is(err, repositories.ErrPermanentSaveFailure) {
+		statusCode = http.StatusUnprocessableEntity
+	}
+	return FailedJob{JobID: jobID, StatusCode: statusCode, Error: err.Error()}
 }
 
 // checkCrawlerRun reports why jobs for the crawler run must be rejected, or
@@ -271,26 +302,30 @@ func (s *IngestionService) checkCrawlerRun(ctx context.Context, id uint) *Failed
 	return nil
 }
 
-// checkSource reports why jobs from the named source must be rejected, or
-// nil if the source is registered and active. JobID is left for the caller
-// to fill in. Unknown/disabled sources are 4xx so the crawler does not retry
-// them; a lookup failure is 503 so it does.
-func (s *IngestionService) checkSource(ctx context.Context, name string) *FailedJob {
+// checkSource returns the named source's id, or why jobs from it must be
+// rejected if it is not registered and active. The failure's JobID is left
+// for the caller to fill in. Unknown/disabled sources are 4xx so the crawler
+// does not retry them; a lookup failure is 503 so it does.
+func (s *IngestionService) checkSource(ctx context.Context, name string) sourceCheck {
+	reject := func(status int, msg string) sourceCheck {
+		return sourceCheck{failure: &FailedJob{StatusCode: status, Error: msg}}
+	}
+
 	if strings.TrimSpace(name) == "" {
-		return &FailedJob{StatusCode: http.StatusBadRequest, Error: "job has no source"}
+		return reject(http.StatusBadRequest, "job has no source")
 	}
 
 	source, err := s.sources.GetSourceByName(ctx, name)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("source %q is not registered", name)}
+		return reject(http.StatusUnprocessableEntity, fmt.Sprintf("source %q is not registered", name))
 	}
 	if err != nil {
-		return &FailedJob{StatusCode: http.StatusServiceUnavailable, Error: fmt.Sprintf("looking up source %q: %v", name, err)}
+		return reject(http.StatusServiceUnavailable, fmt.Sprintf("looking up source %q: %v", name, err))
 	}
 	if !source.IsActive {
-		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("source %q is disabled", name)}
+		return reject(http.StatusUnprocessableEntity, fmt.Sprintf("source %q is disabled", name))
 	}
-	return nil
+	return sourceCheck{id: source.ID}
 }
 
 // extractedJob is the shape the LLM is asked to return, matching Schema.
