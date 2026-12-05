@@ -34,9 +34,41 @@ type newspaperJob struct {
 	Description string `json:"description" jsonschema:"job description: responsibilities, requirements, benefits"`
 }
 
+// maxJobsPerImage is how many vacancies one submission may carry. Jobs beyond
+// it are dropped with a warning, not rejected.
+const maxJobsPerImage = 20
+
+const startUploadQuestion = "All job vacancies from this newspaper must be uploaded in a single session. " +
+	"Each image can contain at most 20 vacancies. Are you ready to proceed?"
+
+type startNewspaperUploadInput struct {
+	UserConfirmed bool `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the question form (the tool then tells you so): set to true ONLY after you asked the user the question in the chat and they explicitly said yes. Never set this on your own."`
+}
+
+type startNewspaperUploadOutput struct {
+	Status          string `json:"status" jsonschema:"started or cancelled"`
+	CrawlerRunID    uint   `json:"crawler_run_id,omitempty" jsonschema:"the upload session id: pass it to every submit_newspaper_vacancies call and to finish_newspaper_upload"`
+	MaxJobsPerImage int    `json:"max_jobs_per_image,omitempty"`
+	Message         string `json:"message"`
+}
+
+type finishNewspaperUploadInput struct {
+	CrawlerRunID uint   `json:"crawler_run_id" jsonschema:"the upload session id returned by start_newspaper_upload"`
+	Source       string `json:"source" jsonschema:"name of the manual source chosen for this session, exactly as returned by select_manual_source"`
+}
+
+type finishNewspaperUploadOutput struct {
+	Message             string `json:"message"`
+	Source              string `json:"source"`
+	CrawlerRunID        uint   `json:"crawler_run_id"`
+	ReconciledStaleJobs int64  `json:"reconciled_stale_jobs" jsonschema:"number of earlier open vacancies from this source that were closed because no image in this session contained them"`
+	ReconcileNote       string `json:"reconcile_note,omitempty" jsonschema:"set if the session could not be finished: closing the earlier vacancies failed or ran out of time. The saved vacancies stay saved; call finish_newspaper_upload again"`
+}
+
 type submitNewspaperVacanciesInput struct {
+	CrawlerRunID  uint           `json:"crawler_run_id" jsonschema:"the upload session id returned by start_newspaper_upload"`
 	Source        string         `json:"source" jsonschema:"name of the manual source the user picked via select_manual_source, exactly as returned (e.g. 'Daily News')"`
-	Jobs          []newspaperJob `json:"jobs" jsonschema:"list of job vacancies extracted from the uploaded newspaper image"`
+	Jobs          []newspaperJob `json:"jobs" jsonschema:"list of job vacancies extracted from ONE newspaper image; at most 20 are processed, the rest are dropped with a warning"`
 	UserConfirmed bool           `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the confirmation form (the tool then tells you so): set to true ONLY after you have shown the jobs and source to the user and they explicitly approved them. Never set this on your own."`
 }
 
@@ -70,11 +102,31 @@ func clientSupportsElicitation(req *mcp.CallToolRequest) bool {
 	return caps.Form != nil || caps.URL == nil
 }
 
+// limitJobs keeps the first maxJobsPerImage jobs and reports how many were
+// dropped. The order the model sent is kept.
+func limitJobs(jobs []newspaperJob) (kept []newspaperJob, ignored int) {
+	if len(jobs) <= maxJobsPerImage {
+		return jobs, 0
+	}
+	return jobs[:maxJobsPerImage], len(jobs) - maxJobsPerImage
+}
+
+// ignoredWarning is the warning shown when a submission had more than
+// maxJobsPerImage jobs.
+func ignoredWarning(sent, ignored int) string {
+	return fmt.Sprintf("%d vacancies were sent but only the first %d are processed; the remaining %d were not included. "+
+		"Upload them as a separate image before finishing, or earlier vacancies of this source may be closed when the upload is finished.",
+		sent, maxJobsPerImage, ignored)
+}
+
 // confirmationMessage renders the jobs and source for the confirmation form.
 // Descriptions are shown in full: the user is approving exactly what will be
 // saved, so nothing may be cut off.
-func confirmationMessage(source string, jobs []newspaperJob) string {
+func confirmationMessage(source string, jobs []newspaperJob, ignored int) string {
 	var b strings.Builder
+	if ignored > 0 {
+		fmt.Fprintf(&b, "Warning: %s\n\n", ignoredWarning(len(jobs)+ignored, ignored))
+	}
 	fmt.Fprintf(&b, "Save these %d vacancies from %q?\n\n", len(jobs), source)
 	for i, j := range jobs {
 		fmt.Fprintf(&b, "%d. %s - %s (%s)\n   %s\n", i+1, j.JobRole, j.Employer, j.Location, strings.TrimSpace(j.Description))
@@ -133,9 +185,9 @@ func askForSource(ctx context.Context, session *mcp.ServerSession, names []strin
 // chosen option (confirmYes, confirmNo or confirmEdit) and, for Edit, the
 // edits the user typed in a follow-up form. A declined or dismissed form
 // counts as No, so nothing is ever saved without an explicit Yes.
-func confirmSubmission(ctx context.Context, session *mcp.ServerSession, source string, jobs []newspaperJob) (choice, edits string, err error) {
+func confirmSubmission(ctx context.Context, session *mcp.ServerSession, source string, jobs []newspaperJob, ignored int) (choice, edits string, err error) {
 	res, err := session.Elicit(ctx, &mcp.ElicitParams{
-		Message: confirmationMessage(source, jobs),
+		Message: confirmationMessage(source, jobs, ignored),
 		RequestedSchema: formSchema(map[string]any{
 			"decision": map[string]any{
 				"type":  "string",
@@ -190,13 +242,13 @@ const statusServerRestarting = "server_restarting"
 // the grace period. Nothing has been saved at this point, so the caller can
 // tell the client to retry. If the user answered first, the answer is
 // returned as usual.
-func confirmUnlessShuttingDown(ctx, shutdown context.Context, session *mcp.ServerSession, source string, jobs []newspaperJob) (choice, edits string, shuttingDown bool, err error) {
+func confirmUnlessShuttingDown(ctx, shutdown context.Context, session *mcp.ServerSession, source string, jobs []newspaperJob, ignored int) (choice, edits string, shuttingDown bool, err error) {
 	confirmCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(shutdown, cancel)
 	defer stop()
 
-	choice, edits, err = confirmSubmission(confirmCtx, session, source, jobs)
+	choice, edits, err = confirmSubmission(confirmCtx, session, source, jobs, ignored)
 	if err != nil && shutdown.Err() != nil && ctx.Err() == nil {
 		return "", "", true, nil
 	}
@@ -223,17 +275,28 @@ type failedVacancyOutput struct {
 	Error    string `json:"error"`
 }
 
-type submitNewspaperVacanciesOutput struct {
-	Message     string                `json:"message"`
-	Source      string                `json:"source"`
-	Submitted   int                   `json:"submitted" jsonschema:"number of jobs sent, including any that failed"`
-	SavedCount  int                   `json:"saved_count" jsonschema:"number of jobs that did not fail: saved, or matched an existing duplicate"`
-	FailedCount int                   `json:"failed_count"`
-	Failed      []failedVacancyOutput `json:"failed,omitempty"`
+// Values of submitNewspaperVacanciesOutput.NextStep.
+const (
+	nextStepContinue = "continue"        // the user chose to upload another image
+	nextStepFinished = "finished"        // the user chose to finish and the session is closed
+	nextStepAskUser  = "ask_user"        // no answer was collected: ask the user in the chat
+	nextStepResubmit = "resubmit_failed" // some jobs were not saved: fix and submit them again
+)
 
-	ReconciledStaleJobs int64  `json:"reconciled_stale_jobs" jsonschema:"number of earlier open vacancies from this source that were closed because they were not in this upload; an upload is treated as the source's full current list"`
-	ReconcileNote       string `json:"reconcile_note,omitempty" jsonschema:"set if closing the earlier vacancies failed or was skipped: because the upload was interrupted, or because every job was saved but time ran out before they could be closed. The jobs that were saved stay saved"`
-	Interrupted         bool   `json:"interrupted,omitempty" jsonschema:"true if the upload was stopped before it finished; the jobs under 'failed' were not all rejected, some were never processed. Submit the full list again, never only the failed jobs"`
+type submitNewspaperVacanciesOutput struct {
+	Message      string                       `json:"message"`
+	Source       string                       `json:"source"`
+	CrawlerRunID uint                         `json:"crawler_run_id"`
+	Submitted    int                          `json:"submitted" jsonschema:"number of jobs sent for processing, including any that failed; jobs dropped for the 20-job limit are not counted"`
+	SavedCount   int                          `json:"saved_count" jsonschema:"number of jobs that did not fail: saved, or matched an existing duplicate"`
+	FailedCount  int                          `json:"failed_count"`
+	Failed       []failedVacancyOutput        `json:"failed,omitempty"`
+	Warning      string                       `json:"warning,omitempty" jsonschema:"set if more than 20 jobs were sent: tell the user and ask them to upload the dropped ones as a separate image"`
+	IgnoredCount int                          `json:"ignored_count,omitempty" jsonschema:"number of jobs dropped because only the first 20 are processed"`
+	Interrupted  bool                         `json:"interrupted,omitempty" jsonschema:"true if the upload was stopped before it finished; the jobs under 'failed' were not all rejected, some were never processed. Submit this image's jobs again"`
+	NextStep     string                       `json:"next_step" jsonschema:"continue, finished, ask_user or resubmit_failed"`
+	Finish       *finishNewspaperUploadOutput `json:"finish,omitempty" jsonschema:"set when the user chose Finish: the result of closing the session"`
+	FinishError  string                       `json:"finish_error,omitempty" jsonschema:"set if the user chose Finish but the session could not be finished; call finish_newspaper_upload"`
 }
 
 // hasScope reports whether the token on the current request carries scope.
@@ -381,8 +444,8 @@ func newSubmitOutput(source string, submitted int, failures []ingestion.FailedJo
 		out.Message = "The upload was stopped before it finished (the server is shutting down or the connection was lost). " +
 			"'saved_count' jobs were saved or matched an existing duplicate. The jobs listed under 'failed' were not saved: " +
 			"some were rejected, and others did not finish because the upload was stopped; each entry's 'error' says which. " +
-			"Submit the full list of jobs again: jobs already saved are recognised as duplicates, so nothing is saved twice, " +
-			"and a rejected job will fail again unless it is corrected first. Do not submit only the failed jobs."
+			"Submit this image's jobs again: jobs already saved are recognised as duplicates, so nothing is saved twice, " +
+			"and a rejected job will fail again unless it is corrected first. Nothing earlier was closed, so submitting only the failed jobs is also fine."
 	}
 	for _, f := range failures {
 		j := jobsByID[f.JobID]
@@ -391,50 +454,205 @@ func newSubmitOutput(source string, submitted int, failures []ingestion.FailedJo
 	return out
 }
 
-// uploadEnded decides how a submission ended, keeping two questions apart:
-// whether every job was processed, and whether there is still time to
-// reconcile.
-//
-// interrupted means some jobs were not processed. It is true when retries were
-// given up (retryGaveUp), or when the work context ended and at least one job
+// uploadInterrupted reports whether some jobs were not processed: retries were
+// given up (retryGaveUp), or the work context ended while at least one job had
 // failed. A work context that ended after every job had already succeeded is
-// not an interruption: the vacancies are saved, and calling that a failed run
-// would make the client replay a list that was fully ingested.
-//
-// reconcile is true only if the upload finished and the work context is still
-// live. When every job succeeded but time (or the connection) ran out,
-// interrupted is false and reconcile is false: report the saved vacancies and
-// leave closing the earlier ones to a repeat of the same submission.
-func uploadEnded(retryGaveUp, workCtxEnded bool, failures int) (interrupted, reconcile bool) {
-	interrupted = retryGaveUp || (workCtxEnded && failures > 0)
-	reconcile = !interrupted && !workCtxEnded
-	return interrupted, reconcile
+// not an interruption: the vacancies are saved, and calling that a failed
+// submission would make the client replay a list that was fully ingested.
+func uploadInterrupted(retryGaveUp, workCtxEnded bool, failures int) bool {
+	return retryGaveUp || (workCtxEnded && failures > 0)
 }
 
 // reconcileFailedNote is the reconcile_note when closing the earlier
-// vacancies failed after every job was saved. workCtxEnded says the cause was
-// the budget running out (or the connection being lost) and not a database
-// error, in which case repeating the submission is the way to finish.
+// vacancies failed. workCtxEnded says the cause was the budget running out (or
+// the connection being lost) and not a database error. Either way the session
+// stays open, so calling finish_newspaper_upload again completes it.
 func reconcileFailedNote(workCtxEnded bool) string {
 	note := "vacancies were saved, but closing stale vacancies failed"
 	if workCtxEnded {
-		note += " because the server ran out of time or the connection was lost; " +
-			"submit the same list again to finish closing them"
+		note += " because the server ran out of time or the connection was lost"
 	}
-	return note
+	return note + "; call finish_newspaper_upload again to finish closing them"
 }
 
-// finalRunStatus is the status a manual submission's crawler run is closed
-// with. A run is COMPLETED only if the upload finished and at least one job
-// succeeded, saved or matched an existing duplicate. An interrupted upload,
-// or one where every job was rejected, is FAILED, so the run does not read as
-// a success when nothing was processed. A run where only some jobs failed is
-// still COMPLETED: the failures are reported to the client.
-func finalRunStatus(interrupted bool, savedCount int) string {
-	if interrupted || savedCount == 0 {
-		return "FAILED"
+// Crawler run statuses used by the upload session.
+const (
+	runStatusRunning   = "RUNNING"
+	runStatusCompleted = "COMPLETED"
+	runStatusFailed    = "FAILED"
+)
+
+// userFacingError is an error whose message is written for the model and the
+// user, so toolErrorUnlessUser passes it on unchanged.
+type userFacingError struct{ msg string }
+
+func (e userFacingError) Error() string { return e.msg }
+
+func userErrorf(format string, args ...any) error {
+	return userFacingError{msg: fmt.Sprintf(format, args...)}
+}
+
+// toolErrorUnlessUser is toolError for helpers that mix user-facing errors
+// (userErrorf) with internal ones: only the internal ones are hidden.
+func toolErrorUnlessUser(publicMessage string, err error) error {
+	var u userFacingError
+	if errors.As(err, &u) {
+		return err
 	}
-	return "COMPLETED"
+	return toolError(publicMessage, err)
+}
+
+// checkSessionRun checks that crawlerRunID is a running upload session. The id
+// is the crawler run's id, so a run that does not exist, or that another run
+// started afterwards marked FAILED, ends the session.
+func checkSessionRun(ctx context.Context, svcs *service.Services, crawlerRunID uint) (status string, err error) {
+	if crawlerRunID == 0 {
+		return "", userErrorf("crawler_run_id is required - call start_newspaper_upload and use the crawler_run_id it returns")
+	}
+	status, err = svcs.CrawlerRuns.GetCrawlerRunStatus(ctx, crawlerRunID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", userErrorf("upload session %d does not exist - call start_newspaper_upload to start a new one", crawlerRunID)
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
+}
+
+// ensureRunningSession is checkSessionRun plus the requirement that the
+// session is still running.
+func ensureRunningSession(ctx context.Context, svcs *service.Services, crawlerRunID uint) error {
+	status, err := checkSessionRun(ctx, svcs, crawlerRunID)
+	if err != nil {
+		return err
+	}
+	if status != runStatusRunning {
+		return userErrorf("upload session %d has ended (status %s), for example because another crawler run started - "+
+			"call start_newspaper_upload to start a new one and upload the images again", crawlerRunID, status)
+	}
+	return nil
+}
+
+// manualSource looks a source up by name and checks it can take manual uploads.
+func manualSource(ctx context.Context, svcs *service.Services, name string) (models.Source, error) {
+	sourceName := strings.TrimSpace(name)
+	if sourceName == "" {
+		return models.Source{}, userErrorf("source is required - call select_manual_source and use the source it returns")
+	}
+	source, err := svcs.Sources.GetSourceByName(ctx, sourceName)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.Source{}, userErrorf("source %q is not registered - call select_manual_source and use the source it returns. %s", sourceName, noMatchingSourceMessage)
+	}
+	if err != nil {
+		return models.Source{}, err
+	}
+	if source.Type != models.SourceTypeManual {
+		return models.Source{}, userErrorf("source %q is not a manual source - call select_manual_source and use the source it returns. %s", sourceName, noMatchingSourceMessage)
+	}
+	if !source.IsActive {
+		return models.Source{}, userErrorf("source %q is disabled", sourceName)
+	}
+	return source, nil
+}
+
+// askYesNo shows a Yes / No form. Only an accepted Yes is true: a No, a
+// declined form or a dismissed one are all false.
+func askYesNo(ctx context.Context, session *mcp.ServerSession, message, title string) (bool, error) {
+	res, err := session.Elicit(ctx, &mcp.ElicitParams{
+		Message: message,
+		RequestedSchema: formSchema(map[string]any{
+			"decision": map[string]any{
+				"type":  "string",
+				"title": title,
+				"enum":  []string{confirmYes, confirmNo},
+			},
+		}),
+	})
+	if err != nil {
+		return false, err
+	}
+	if res.Action != "accept" {
+		return false, nil
+	}
+	picked, _ := res.Content["decision"].(string)
+	return strings.EqualFold(picked, confirmYes), nil
+}
+
+const (
+	choiceContinue = "Continue"
+	choiceFinish   = "Finish"
+)
+
+// askContinueOrFinish asks whether to upload another image or finish the
+// session. It returns nextStepAskUser if the form could not be shown, was
+// dismissed, or was answered with something else: nothing is ever finished
+// without an explicit Finish.
+func askContinueOrFinish(ctx context.Context, session *mcp.ServerSession, saved int) string {
+	res, err := session.Elicit(ctx, &mcp.ElicitParams{
+		Message: fmt.Sprintf("Saved %d vacancies. Upload another image, or finish this upload? "+
+			"Finishing closes earlier vacancies of this source that were not in any image of this session.", saved),
+		RequestedSchema: formSchema(map[string]any{
+			"decision": map[string]any{
+				"type":  "string",
+				"title": "What next?",
+				"enum":  []string{choiceContinue, choiceFinish},
+			},
+		}),
+	})
+	if err != nil || res.Action != "accept" {
+		return nextStepAskUser
+	}
+	picked, _ := res.Content["decision"].(string)
+	switch {
+	case strings.EqualFold(picked, choiceContinue):
+		return nextStepContinue
+	case strings.EqualFold(picked, choiceFinish):
+		return nextStepFinished
+	}
+	return nextStepAskUser
+}
+
+// finishSession ends an upload session: it closes the earlier open vacancies
+// of the source that no image of the session contained, then marks the run
+// COMPLETED. If closing fails the run stays RUNNING so finishing can be
+// repeated; a session already COMPLETED is reported as finished.
+func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Services, crawlerRunID uint, sourceName string) (finishNewspaperUploadOutput, error) {
+	out := finishNewspaperUploadOutput{Source: sourceName, CrawlerRunID: crawlerRunID}
+
+	status, err := checkSessionRun(ctx, svcs, crawlerRunID)
+	if err != nil {
+		return out, err
+	}
+	switch status {
+	case runStatusCompleted:
+		out.Message = "This upload session was already finished."
+		return out, nil
+	case runStatusRunning:
+	default:
+		return out, userErrorf("upload session %d has ended (status %s), for example because another crawler run started, "+
+			"so no earlier vacancies were closed - start a new session and upload the images again", crawlerRunID, status)
+	}
+
+	// Reconcile runs under the work context, so a database lock cannot keep it
+	// going past the cutoff and use up the time reserved to answer. It is one
+	// transaction: if the budget cancels it, nothing is closed.
+	workCtx, cancelWork := budget.withCutoff(ctx)
+	defer cancelWork()
+
+	closed, err := svcs.JobPosts.ReconcileStaleVacancies(workCtx, crawlerRunID, []string{sourceName})
+	if err != nil {
+		log.Printf("reconcile after manual run %d failed: %v", crawlerRunID, err)
+		out.Message = "The vacancies are saved, but the upload could not be finished."
+		out.ReconcileNote = reconcileFailedNote(workCtx.Err() != nil)
+		return out, nil
+	}
+	out.ReconciledStaleJobs = closed
+	if err := svcs.CrawlerRuns.CompleteCrawlerRun(context.WithoutCancel(ctx), crawlerRunID, runStatusCompleted); err != nil {
+		log.Printf("failed to close crawler run %d as %s: %v", crawlerRunID, runStatusCompleted, err)
+		out.ReconcileNote = "earlier vacancies were closed, but the session could not be marked finished; call finish_newspaper_upload again"
+	}
+	out.Message = fmt.Sprintf("Upload finished. %d earlier vacancies of this source that were not in this session were closed.", closed)
+	return out, nil
 }
 
 // registerManualUploadTools registers the newspaper upload tools. shutdown is
@@ -445,9 +663,55 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 	budget := newDrainBudget(shutdown, drainWorkBudget)
 
 	mcp.AddTool(server, &mcp.Tool{
+		Name: "start_newspaper_upload",
+		Description: "Start a newspaper upload session. Call this FIRST, before reading the image or any other upload tool. " +
+			"It asks the user whether they are ready to upload all job vacancies of the newspaper in one session, " +
+			"at most 20 per image, and shows a Yes / No form. On No (status 'cancelled') stop: nothing was created. " +
+			"On Yes (status 'started') it returns 'crawler_run_id', the session id: pass it to every " +
+			"submit_newspaper_vacancies call and to finish_newspaper_upload. If the client cannot show the form, " +
+			"this tool says so: ask the user the question in the chat and call it again with user_confirmed=true " +
+			"only after their explicit yes. If it fails with a missing-scope error, the user may not upload " +
+			"newspaper vacancies: stop and tell them.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in startNewspaperUploadInput) (*mcp.CallToolResult, any, error) {
+		if !hasScope(req, submitNewspaperVacanciesScope) {
+			return nil, nil, errMissingUploadScope
+		}
+
+		if clientSupportsElicitation(req) {
+			ready, err := askYesNo(ctx, req.Session, startUploadQuestion, "Ready to proceed?")
+			if err != nil {
+				return nil, nil, fmt.Errorf("could not get the user's answer, nothing was started: %w", err)
+			}
+			if !ready {
+				return nil, startNewspaperUploadOutput{
+					Status:  "cancelled",
+					Message: "The user chose No. Nothing was started.",
+				}, nil
+			}
+		} else if !in.UserConfirmed {
+			return nil, nil, fmt.Errorf("this client cannot show a question form: ask the user in the chat: %q "+
+				"and call this tool again with user_confirmed=true only after their explicit yes", startUploadQuestion)
+		}
+
+		run, err := svcs.CrawlerRuns.CreateCrawlerRun(ctx)
+		if err != nil {
+			return nil, nil, toolError("start_newspaper_upload", err)
+		}
+		return nil, startNewspaperUploadOutput{
+			Status:          "started",
+			CrawlerRunID:    run.ID,
+			MaxJobsPerImage: maxJobsPerImage,
+			Message: "Upload session started. Ask the user to upload the first image (at most 20 vacancies per image; " +
+				"a page with more ads must be split into several images). Then extract its jobs, call select_manual_source " +
+				"once for the session, and call submit_newspaper_vacancies with this crawler_run_id.",
+		}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
 		Name: "select_manual_source",
 		Description: "Let the user choose which manual source (newspaper) an uploaded newspaper image came from. " +
-			"Call this after extracting the jobs from the image. It shows the user a select box of the active " +
+			"Call this once per upload session, after start_newspaper_upload and after extracting the jobs of the first image. " +
+			"It shows the user a select box of the active " +
 			"manual sources; pass the returned 'source' to submit_newspaper_vacancies. If the client cannot show " +
 			"a select box, the result has status 'choose_in_chat' and a list of sources: ask the user to pick one " +
 			"of exactly those names. The user may only choose a listed source - never invent or guess one. " +
@@ -504,14 +768,16 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "submit_newspaper_vacancies",
-		Description: "Submit job vacancies extracted from a newspaper image for deduplication, " +
-			"classification, and storage in the labour market database. This tool does not read " +
-			"images itself - before calling it, read the uploaded newspaper image yourself and " +
+		Description: "Submit the job vacancies of ONE newspaper image, as part of an upload session started with " +
+			"start_newspaper_upload, for deduplication, classification, and storage in the labour market database. " +
+			"This tool does not read images itself - before calling it, read the uploaded newspaper image yourself and " +
 			"extract each job's employer, role, location, and description.\n\n" +
-			"Workflow: (1) extract the jobs from the image, (2) call select_manual_source so the " +
-			"user chooses the newspaper as the source, (3) show the extracted jobs and the chosen " +
-			"source in the chat as a readable list or table, (4) call this tool. It shows the user a " +
-			"Yes / No / Edit form and saves only on Yes.\n\n" +
+			"Workflow: (1) extract the jobs from the image, (2) on the first image of the session call " +
+			"select_manual_source so the user chooses the newspaper as the source, (3) show the extracted jobs and the chosen " +
+			"source in the chat as a readable list or table, (4) call this tool with the session's crawler_run_id. " +
+			"It shows the user a Yes / No / Edit form and saves only on Yes. At most 20 jobs are processed per call: " +
+			"extra jobs are dropped and the result has a 'warning' and 'ignored_count' - tell the user and ask them to " +
+			"upload the dropped ads as a separate image.\n\n" +
 			"Results: status 'cancelled' means the user chose No - stop, nothing was saved. Status " +
 			"'edits_requested' means the user chose Edit - apply their 'edits' to the jobs (if 'edits' " +
 			"is empty, unclear or doesn't match any job, ask the user in chat what they meant instead of " +
@@ -519,16 +785,19 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"call this tool again with the updated jobs so they confirm again. Status 'server_restarting' " +
 			"means the server began shutting down before the user answered: nothing was saved, so tell " +
 			"the user and call this tool again with the same jobs after a short wait. On success (the user " +
-			"chose Yes) the result has no status; it has 'submitted' (jobs sent), 'saved_count', 'failed_count' and 'failed' - " +
-			"tell the user how many were saved and list any that failed. Each upload is treated as the " +
-			"source's full current list: earlier open vacancies from the same source that are not in this " +
-			"upload are closed, and 'reconciled_stale_jobs' is how many were closed. If it is above 0, tell " +
-			"the user that many earlier vacancies from the source were closed. If 'reconcile_note' is set, " +
-			"tell the user what it says; the jobs that were saved stay saved. If 'interrupted' is true, the " +
-			"upload was stopped before it finished and no earlier vacancies were closed: tell the user, and " +
-			"call this tool again with the FULL list of jobs (jobs already saved are recognised as " +
-			"duplicates, so nothing is saved twice) - never with only the failed jobs, because closing " +
-			"earlier vacancies would then close the ones already saved.\n\n" +
+			"chose Yes) the result has no status; it has 'submitted' (jobs sent), 'saved_count', 'failed_count', 'failed' " +
+			"and 'next_step' - tell the user how many were saved (saved_count, which includes jobs that matched an existing " +
+			"duplicate) and list any that failed. This tool never closes earlier vacancies by itself; that happens only when the " +
+			"session is finished. After saving it asks the user Continue or Finish, and 'next_step' says what to do: " +
+			"'continue' - ask the user for the next image and repeat with the same crawler_run_id and source; " +
+			"'finished' - the user chose Finish, the session is closed and 'finish.reconciled_stale_jobs' is how many earlier " +
+			"vacancies of the source were closed (if above 0, tell the user; if 'finish.reconcile_note' is set, tell the user " +
+			"what it says); 'ask_user' - the form could not be answered: ask the user in the chat whether to upload another " +
+			"image or finish, and to finish call finish_newspaper_upload; 'resubmit_failed' - some jobs were not saved: tell the " +
+			"user, and call this tool again with those jobs corrected (nothing earlier was closed, so resubmitting only the " +
+			"failed jobs is fine). If 'interrupted' is true the upload was stopped before it finished: tell the user, and call " +
+			"this tool again with this image's jobs (jobs already saved are recognised as duplicates, so nothing is saved twice). " +
+			"If it fails because the session has ended, tell the user the session ended and start a new one.\n\n" +
 			"If the client cannot show the form, this tool says so: then ask the user in chat and call " +
 			"it again with user_confirmed=true only after their explicit yes.\n\n" +
 			"IMPORTANT: never invent a source name - it must be one returned by select_manual_source.",
@@ -547,28 +816,26 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			return nil, nil, errMissingUploadScope
 		}
 
-		sourceName := strings.TrimSpace(in.Source)
-		if sourceName == "" {
-			return nil, nil, fmt.Errorf("source is required - call select_manual_source and use the source it returns")
-		}
-		source, err := svcs.Sources.GetSourceByName(ctx, sourceName)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, nil, fmt.Errorf("source %q is not registered - call select_manual_source and use the source it returns. %s", sourceName, noMatchingSourceMessage)
-		}
+		source, err := manualSource(ctx, svcs, in.Source)
 		if err != nil {
-			return nil, nil, toolError("submit_newspaper_vacancies", err)
+			return nil, nil, toolErrorUnlessUser("submit_newspaper_vacancies", err)
 		}
-		if source.Type != models.SourceTypeManual {
-			return nil, nil, fmt.Errorf("source %q is not a manual source - call select_manual_source and use the source it returns. %s", sourceName, noMatchingSourceMessage)
+		if err := ensureRunningSession(ctx, svcs, in.CrawlerRunID); err != nil {
+			return nil, nil, toolErrorUnlessUser("submit_newspaper_vacancies", err)
 		}
-		if !source.IsActive {
-			return nil, nil, fmt.Errorf("source %q is disabled", sourceName)
+
+		// Only the first maxJobsPerImage jobs are processed; the rest are dropped
+		// with a warning, not rejected.
+		jobs, ignored := limitJobs(in.Jobs)
+		warning := ""
+		if ignored > 0 {
+			warning = ignoredWarning(len(in.Jobs), ignored)
 		}
 
 		// Confirm only after the cheap checks above, so the user is never asked
 		// to approve a submission that would be rejected anyway.
 		if clientSupportsElicitation(req) {
-			choice, edits, shuttingDown, err := confirmUnlessShuttingDown(ctx, shutdown, req.Session, source.Name, in.Jobs)
+			choice, edits, shuttingDown, err := confirmUnlessShuttingDown(ctx, shutdown, req.Session, source.Name, jobs, ignored)
 			if err != nil {
 				return nil, nil, fmt.Errorf("could not get the user's confirmation, nothing was saved: %w", err)
 			}
@@ -598,74 +865,89 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 					"get their explicit yes, then call this tool again with user_confirmed=true")
 		}
 
-		// The ingestion pipeline links every job to a crawler run, so each
-		// manual submission gets its own run, closed once the batch is done.
-		run, err := svcs.CrawlerRuns.CreateCrawlerRun(ctx)
-		if err != nil {
-			return nil, nil, toolError("submit_newspaper_vacancies", err)
-		}
-		runStatus := "FAILED"
-		defer func() {
-			// Detached from ctx so a cancelled request still closes the run.
-			if err := svcs.CrawlerRuns.CompleteCrawlerRun(context.WithoutCancel(ctx), run.ID, runStatus); err != nil {
-				log.Printf("failed to close crawler run %d as %s: %v", run.ID, runStatus, err)
-			}
-		}()
-
-		rawJobs := make([]ingestion.RawJobInput, len(in.Jobs))
-		jobsByID := make(map[string]newspaperJob, len(in.Jobs))
-		for i, j := range in.Jobs {
-			id := fmt.Sprintf("manual-%d-%d", run.ID, i)
+		runID := in.CrawlerRunID
+		// Several images share one run, so ids carry a per-submission part. They
+		// only label jobs in failure reports; they are not stored.
+		batch := time.Now().UnixNano()
+		rawJobs := make([]ingestion.RawJobInput, len(jobs))
+		jobsByID := make(map[string]newspaperJob, len(jobs))
+		for i, j := range jobs {
+			id := fmt.Sprintf("manual-%d-%d-%d", runID, batch, i)
 			rawJobs[i] = ingestion.RawJobInput{
 				JobID:        id,
 				Employer:     j.Employer,
 				JobRole:      j.JobRole,
 				Location:     j.Location,
 				Description:  j.Description,
-				CrawlerRunID: run.ID,
+				CrawlerRunID: runID,
 				Source:       source.Name,
 			}
 			jobsByID[id] = j
 		}
 
 		// Ingestion is cut off at one fixed point after shutdown begins, so the
-		// rest of the grace period is left to close the run and answer. A
-		// submission that got here late has only the time that remains, or none.
+		// rest of the grace period is left to answer. A submission that got here
+		// late has only the time that remains, or none.
 		workCtx, cancelWork := budget.withCutoff(ctx)
 		defer cancelWork()
 
-		failures, retryGaveUp := processWithRetry(workCtx, shutdown, ingestionSvc, rawJobs, retryDelay)
-		logFailedJobs(run.ID, failures)
-		interrupted, canReconcile := uploadEnded(retryGaveUp, workCtx.Err() != nil, len(failures))
+		processor := newConcurrentProcessor(ingestionSvc, manualUploadConcurrency)
+		failures, retryGaveUp := processWithRetry(workCtx, shutdown, processor, rawJobs, retryDelay)
+		logFailedJobs(runID, failures)
+		interrupted := uploadInterrupted(retryGaveUp, workCtx.Err() != nil, len(failures))
 
 		out := newSubmitOutput(source.Name, len(rawJobs), failures, jobsByID, interrupted)
-		runStatus = finalRunStatus(interrupted, out.SavedCount)
+		out.CrawlerRunID = runID
+		out.Warning = warning
+		out.IgnoredCount = ignored
 
-		// An interrupted upload must not reconcile: it closes every earlier open
-		// vacancy of the source that is not in this run, and the jobs that were
-		// never processed would be among them.
-		if interrupted {
-			out.ReconcileNote = "earlier vacancies were not closed because the upload did not finish"
-			return nil, out, nil
-		}
-		// Every job was processed, but the time ran out (or the connection was
-		// lost) before reconciling. The upload itself succeeded.
-		if !canReconcile {
-			out.ReconcileNote = "all vacancies were saved, but earlier vacancies were not closed because the server ran out of time " +
-				"or the connection was lost; submit the same list again to finish closing them"
+		// Some jobs were not saved: the model reports them and resubmits. Earlier
+		// vacancies are only closed when the session is finished, so this is safe.
+		if interrupted || len(failures) > 0 {
+			out.NextStep = nextStepResubmit
 			return nil, out, nil
 		}
 
-		// Reconcile runs under the work context too, so a database lock cannot
-		// keep it going past the cutoff and use up the time reserved to close the
-		// run and answer. It is one transaction: if the budget cancels it, nothing
-		// is closed, and the jobs saved above are already committed.
-		closed, err := svcs.JobPosts.ReconcileStaleVacancies(workCtx, run.ID, []string{source.Name})
+		out.NextStep = nextStepAskUser
+		if clientSupportsElicitation(req) {
+			out.NextStep = askContinueOrFinish(ctx, req.Session, out.SavedCount)
+		}
+		if out.NextStep == nextStepFinished {
+			fin, err := finishSession(ctx, budget, svcs, runID, source.Name)
+			if err != nil {
+				out.NextStep = nextStepAskUser
+				out.FinishError = err.Error()
+				return nil, out, nil
+			}
+			out.Finish = &fin
+			if fin.ReconcileNote != "" {
+				out.NextStep = nextStepAskUser
+			}
+		}
+		return nil, out, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "finish_newspaper_upload",
+		Description: "Finish a newspaper upload session: closes the earlier open vacancies of the source that no image of " +
+			"the session contained, and ends the session. Normally the user chooses Finish in the form shown by " +
+			"submit_newspaper_vacancies and this is done for them. Call this tool only when the user asks to finish in the chat " +
+			"(for example the client cannot show forms, or a submit result says to). Pass the session's crawler_run_id and the " +
+			"source. Calling it again for a finished session is harmless. The result has 'reconciled_stale_jobs' (how many " +
+			"earlier vacancies were closed - tell the user if above 0) and, if set, 'reconcile_note' - tell the user what it " +
+			"says and call this tool again.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in finishNewspaperUploadInput) (*mcp.CallToolResult, any, error) {
+		if !hasScope(req, submitNewspaperVacanciesScope) {
+			return nil, nil, errMissingUploadScope
+		}
+		source, err := manualSource(ctx, svcs, in.Source)
 		if err != nil {
-			log.Printf("reconcile after manual run %d failed: %v", run.ID, err)
-			out.ReconcileNote = reconcileFailedNote(workCtx.Err() != nil)
+			return nil, nil, toolErrorUnlessUser("finish_newspaper_upload", err)
 		}
-		out.ReconciledStaleJobs = closed
+		out, err := finishSession(ctx, budget, svcs, in.CrawlerRunID, source.Name)
+		if err != nil {
+			return nil, nil, toolErrorUnlessUser("finish_newspaper_upload", err)
+		}
 		return nil, out, nil
 	})
 }
