@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"marketlens-go-backend/internal/models"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -77,4 +78,19 @@ func (r *Store) CreateSource(ctx context.Context, source *models.Source) error {
 		}
 		return tx.First(source, existing.ID).Error
 	})
+}
+
+// DeleteSource soft-deletes a source and marks it inactive in the same
+// statement, so a deleted source never reads as active. A missing or
+// already-deleted source is gorm.ErrRecordNotFound.
+func (r *Store) DeleteSource(ctx context.Context, id uint) error {
+	res := r.db.WithContext(ctx).Model(&models.Source{}).Where("id = ?", id).
+		Updates(map[string]interface{}{"is_active": false, "deleted_at": time.Now()})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
