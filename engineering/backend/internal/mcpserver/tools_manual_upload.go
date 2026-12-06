@@ -630,6 +630,15 @@ func askContinueOrFinish(ctx context.Context, session *mcp.ServerSession, saved 
 	return nextStepAskUser
 }
 
+// jobsStillToSubmit reports whether more jobs of the current image remain to be
+// submitted: the model said so, or this batch had more jobs than the limit and
+// the extra ones were dropped. Finish must not be offered then, because
+// finishing would close earlier vacancies that match the dropped jobs and the
+// ended session could no longer take them.
+func jobsStillToSubmit(moreFromImage bool, ignored int) bool {
+	return moreFromImage || ignored > 0
+}
+
 // nextStepAfterSave decides what follows a successful save. When more ads of the
 // same image are still to be submitted there is nothing to ask: the next step is
 // to continue. Otherwise the user is asked Continue or Finish, and if the client
@@ -945,7 +954,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			return nil, out, nil
 		}
 
-		out.NextStep = nextStepAfterSave(ctx, req, in.MoreJobsFromThisImage, out.SavedCount)
+		out.NextStep = nextStepAfterSave(ctx, req, jobsStillToSubmit(in.MoreJobsFromThisImage, ignored), out.SavedCount)
 		if out.NextStep != nextStepFinished {
 			out.Message += " " + showBatchReminder
 		}

@@ -1128,3 +1128,53 @@ func TestInstructionsRequireBatchTable(t *testing.T) {
 		t.Error("instructions still discourage writing the ads out")
 	}
 }
+
+func TestJobsStillToSubmit(t *testing.T) {
+	tests := []struct {
+		name    string
+		more    bool
+		ignored int
+		want    bool
+	}{
+		{"nothing left", false, 0, false},
+		{"the model said more jobs remain", true, 0, true},
+		{"jobs were dropped by the batch limit", false, 1, true},
+		{"jobs dropped and the model said more remain", true, 5, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobsStillToSubmit(tt.more, tt.ignored); got != tt.want {
+				t.Errorf("jobsStillToSubmit(%v, %d) = %v, want %v", tt.more, tt.ignored, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDroppedJobsNeverOfferFinish checks the whole decision: when the batch
+// limit dropped jobs, the user is not asked Continue or Finish even though the
+// model did not set more_jobs_from_this_image.
+func TestDroppedJobsNeverOfferFinish(t *testing.T) {
+	asked := 0
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "probe"},
+		func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+			ignored := 1 // eleven jobs sent, ten processed
+			return nil, map[string]any{"v": nextStepAfterSave(ctx, req, jobsStillToSubmit(false, ignored), 10)}, nil
+		})
+	session := connectInMemory(t, server, &mcp.ClientOptions{
+		ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			asked++
+			return accept(map[string]any{"decision": "Finish"}), nil
+		},
+	})
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "probe"})
+	if err != nil || res.IsError {
+		t.Fatalf("call tool: %v %v", err, res)
+	}
+	if got := stringField(t, res, "v"); got != nextStepContinue {
+		t.Errorf("next step = %q, want %q", got, nextStepContinue)
+	}
+	if asked != 0 {
+		t.Errorf("the user was asked Continue or Finish %d time(s), want 0", asked)
+	}
+}
