@@ -17,6 +17,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"marketlens-go-backend/internal/ingestion"
+	"marketlens-go-backend/internal/repositories"
+	"marketlens-go-backend/internal/service"
 )
 
 func TestHasScope(t *testing.T) {
@@ -136,7 +138,7 @@ func TestConfirmationMessage(t *testing.T) {
 			source:  "Daily News",
 			jobs:    []newspaperJob{{Employer: "A", JobRole: "Clerk", Location: "Kandy", Description: "d"}},
 			ignored: 5,
-			want:    []string{"Warning: 6 vacancies were sent but only the first 20 are processed", "remaining 5 were not included", `Save these 1 vacancies from "Daily News"?`},
+			want:    []string{"Warning: 6 vacancies were sent but only the first 10 are processed", "remaining 5 were not included", `Save these 1 vacancies from "Daily News"?`},
 		},
 	}
 	for _, tt := range tests {
@@ -776,12 +778,12 @@ func TestNewSubmitOutput(t *testing.T) {
 			wantErrPrefixes: []string{"rejected:"},
 		},
 		{
-			name:            "interrupted upload tells the client to resubmit this image",
+			name:            "interrupted upload tells the client to resubmit this batch",
 			failures:        oneFailure,
 			interrupted:     true,
 			wantSaved:       2,
 			wantFailedCount: 1,
-			wantMessage:     []string{"stopped before it finished", "Submit this image's jobs again", "submitting only the failed jobs is also fine"},
+			wantMessage:     []string{"stopped before it finished", "Submit this batch's jobs again", "submitting only the failed jobs is also fine"},
 			wantNotInMsg:    []string{"were not processed"},
 			wantFailedRoles: []string{"Clerk"},
 			wantErrPrefixes: []string{"rejected:"},
@@ -896,10 +898,10 @@ func TestLimitJobs(t *testing.T) {
 		wantIgnored int
 	}{
 		{"fewer than the limit", 5, 5, 0},
-		{"exactly the limit", 20, 20, 0},
-		{"one over", 21, 20, 1},
-		{"25 ads", 25, 20, 5},
-		{"a hundred ads", 100, 20, 80},
+		{"exactly the limit", 10, 10, 0},
+		{"one over", 11, 10, 1},
+		{"25 ads", 25, 10, 15},
+		{"a hundred ads", 100, 10, 90},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -917,8 +919,8 @@ func TestLimitJobs(t *testing.T) {
 }
 
 func TestIgnoredWarning(t *testing.T) {
-	got := ignoredWarning(25, 5)
-	for _, w := range []string{"25 vacancies were sent", "only the first 20 are processed", "remaining 5 were not included", "separate image"} {
+	got := ignoredWarning(15, 5)
+	for _, w := range []string{"15 vacancies were sent", "only the first 10 are processed", "remaining 5 were not included", "next call"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("warning %q does not contain %q", got, w)
 		}
@@ -1008,5 +1010,121 @@ func TestAskContinueOrFinish(t *testing.T) {
 				t.Errorf("askContinueOrFinish = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestBatchSizeMatchesText keeps the batch size written in the instructions
+// and tool text in step with maxJobsPerSubmit, since the model reads the text
+// and the server enforces the constant.
+func TestBatchSizeMatchesText(t *testing.T) {
+	n := fmt.Sprint(maxJobsPerSubmit)
+	for name, text := range map[string]string{
+		"instructions":       newspaperInstructions,
+		"start question":     startUploadQuestion,
+		"over-limit warning": ignoredWarning(maxJobsPerSubmit+1, 1),
+	} {
+		if !strings.Contains(text, n) {
+			t.Errorf("%s does not mention the batch size %s", name, n)
+		}
+	}
+	if strings.Contains(newspaperInstructions, "20 vacancies") || strings.Contains(newspaperInstructions, "first 20") {
+		t.Error("instructions still mention the old limit of 20")
+	}
+}
+
+func TestNextStepAfterSave(t *testing.T) {
+	// A nil request is a client that cannot show forms.
+	if got := nextStepAfterSave(context.Background(), nil, true, 10); got != nextStepContinue {
+		t.Errorf("more jobs from the image: next step = %q, want %q, with no form shown", got, nextStepContinue)
+	}
+	if got := nextStepAfterSave(context.Background(), nil, false, 10); got != nextStepAskUser {
+		t.Errorf("last batch on a client without forms: next step = %q, want %q", got, nextStepAskUser)
+	}
+}
+
+// TestMoreJobsFlagSkipsForm checks the flag through a real tool call: with
+// more_jobs_from_this_image the client is never asked Continue or Finish, and
+// without it the form is shown.
+func TestMoreJobsFlagSkipsForm(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		more      bool
+		wantAsked int
+		wantStep  string
+	}{
+		{"more jobs from the image: no form", true, 0, nextStepContinue},
+		{"last batch of the image: form shown", false, 1, nextStepFinished},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			asked := 0
+			server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
+			mcp.AddTool(server, &mcp.Tool{Name: "probe"},
+				func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+					return nil, map[string]any{"v": nextStepAfterSave(ctx, req, tt.more, 10)}, nil
+				})
+			session := connectInMemory(t, server, &mcp.ClientOptions{
+				ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+					asked++
+					return accept(map[string]any{"decision": "Finish"}), nil
+				},
+			})
+			res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "probe"})
+			if err != nil || res.IsError {
+				t.Fatalf("call tool: %v %v", err, res)
+			}
+			if got := stringField(t, res, "v"); got != tt.wantStep {
+				t.Errorf("next step = %q, want %q", got, tt.wantStep)
+			}
+			if asked != tt.wantAsked {
+				t.Errorf("client was asked %d time(s), want %d", asked, tt.wantAsked)
+			}
+		})
+	}
+}
+
+// TestFallbackHintReachesTheModel checks that every place that falls back from
+// a form tells the model to try a tappable choice box before the chat.
+func TestFallbackHintReachesTheModel(t *testing.T) {
+	for _, w := range []string{"tappable", "AskUserQuestion", "in the chat"} {
+		if !strings.Contains(askFallbackHint, w) {
+			t.Errorf("askFallbackHint does not mention %q", w)
+		}
+	}
+	if !strings.Contains(newspaperInstructions, "tappable multiple-choice question tool") {
+		t.Error("instructions do not tell the model to try a tappable choice box first")
+	}
+
+	server := New(context.Background(), service.NewServices(repositories.NewStore(nil)), nil)
+	session := connectInMemory(t, server, nil)
+	tools, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	for _, tool := range tools.Tools {
+		switch tool.Name {
+		case "start_newspaper_upload", "select_manual_source", "submit_newspaper_vacancies":
+			if !strings.Contains(tool.Description, "tappable") {
+				t.Errorf("%s description does not mention the tappable fallback", tool.Name)
+			}
+		}
+	}
+}
+
+func TestShowBatchReminder(t *testing.T) {
+	for _, w := range []string{"Before every call to submit_newspaper_vacancies", "numbered table", "before they approve"} {
+		if !strings.Contains(showBatchReminder, w) {
+			t.Errorf("reminder does not mention %q", w)
+		}
+	}
+}
+
+func TestInstructionsRequireBatchTable(t *testing.T) {
+	for _, w := range []string{"ALWAYS show the batch", "before you call submit_newspaper_vacancies", "Never call submit_newspaper_vacancies without having shown that batch's table first"} {
+		if !strings.Contains(newspaperInstructions, w) {
+			t.Errorf("instructions do not contain %q", w)
+		}
+	}
+	if strings.Contains(newspaperInstructions, "do not try to write out") {
+		t.Error("instructions still discourage writing the ads out")
 	}
 }

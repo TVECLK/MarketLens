@@ -34,12 +34,29 @@ type newspaperJob struct {
 	Description string `json:"description" jsonschema:"job description: responsibilities, requirements, benefits"`
 }
 
-// maxJobsPerImage is how many vacancies one submission may carry. Jobs beyond
-// it are dropped with a warning, not rejected.
-const maxJobsPerImage = 20
+// maxJobsPerSubmit is how many vacancies one submit call may carry, so a call
+// stays well inside the client's tool-call timeout. An image with more ads is
+// submitted in several calls of the same session. Jobs beyond it are dropped
+// with a warning, not rejected.
+const maxJobsPerSubmit = 10
 
-const startUploadQuestion = "All job vacancies from this newspaper must be uploaded in a single session. " +
-	"Each image can contain at most 20 vacancies. Are you ready to proceed?"
+// showBatchReminder is repeated in the results the model reads right before it
+// prepares a batch. The instructions already say it, but a reminder in the
+// latest tool result is far more likely to be followed than text read once at
+// the start of the conversation.
+const showBatchReminder = "Before every call to submit_newspaper_vacancies, write the batch you are about to submit " +
+	"in your reply as a numbered table (employer, role, location, description) with the source, so the user can read " +
+	"it before they approve."
+
+// askFallbackHint tells the model how to ask a question when the client cannot
+// show the server's own form. It tries a tappable choice box first and the chat
+// last, so the user still gets buttons wherever the client has them.
+const askFallbackHint = "Ask it with your client's tappable multiple-choice question tool if you have one " +
+	"(for example AskUserQuestion), offering exactly the options named here; if you have no such tool, " +
+	"or there are more options than it allows, write the options out in the chat and let the user reply."
+
+var startUploadQuestion = fmt.Sprintf("All job vacancies from this newspaper must be uploaded in a single session. "+
+	"They are submitted in batches of at most %d vacancies. Are you ready to proceed?", maxJobsPerSubmit)
 
 type startNewspaperUploadInput struct {
 	UserConfirmed bool `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the question form (the tool then tells you so): set to true ONLY after you asked the user the question in the chat and they explicitly said yes. Never set this on your own."`
@@ -66,10 +83,11 @@ type finishNewspaperUploadOutput struct {
 }
 
 type submitNewspaperVacanciesInput struct {
-	CrawlerRunID  uint           `json:"crawler_run_id" jsonschema:"the upload session id returned by start_newspaper_upload"`
-	Source        string         `json:"source" jsonschema:"name of the manual source the user picked via select_manual_source, exactly as returned (e.g. 'Daily News')"`
-	Jobs          []newspaperJob `json:"jobs" jsonschema:"list of job vacancies extracted from ONE newspaper image; at most 20 are processed, the rest are dropped with a warning"`
-	UserConfirmed bool           `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the confirmation form (the tool then tells you so): set to true ONLY after you have shown the jobs and source to the user and they explicitly approved them. Never set this on your own."`
+	CrawlerRunID          uint           `json:"crawler_run_id" jsonschema:"the upload session id returned by start_newspaper_upload"`
+	Source                string         `json:"source" jsonschema:"name of the manual source the user picked via select_manual_source, exactly as returned (e.g. 'Daily News')"`
+	Jobs                  []newspaperJob `json:"jobs" jsonschema:"one batch of job vacancies extracted from a newspaper image; at most 10 are processed, the rest are dropped with a warning"`
+	MoreJobsFromThisImage bool           `json:"more_jobs_from_this_image,omitempty" jsonschema:"set true when this batch is NOT the last one of the current image (more ads on this image still have to be submitted): the user is then not asked Continue or Finish. Leave it false on the last batch of an image"`
+	UserConfirmed         bool           `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the confirmation form (the tool then tells you so): set to true ONLY after you have shown the jobs and source to the user and they explicitly approved them. Never set this on your own."`
 }
 
 // submitDecisionOutput is returned instead of a save result when the user
@@ -102,21 +120,21 @@ func clientSupportsElicitation(req *mcp.CallToolRequest) bool {
 	return caps.Form != nil || caps.URL == nil
 }
 
-// limitJobs keeps the first maxJobsPerImage jobs and reports how many were
+// limitJobs keeps the first maxJobsPerSubmit jobs and reports how many were
 // dropped. The order the model sent is kept.
 func limitJobs(jobs []newspaperJob) (kept []newspaperJob, ignored int) {
-	if len(jobs) <= maxJobsPerImage {
+	if len(jobs) <= maxJobsPerSubmit {
 		return jobs, 0
 	}
-	return jobs[:maxJobsPerImage], len(jobs) - maxJobsPerImage
+	return jobs[:maxJobsPerSubmit], len(jobs) - maxJobsPerSubmit
 }
 
 // ignoredWarning is the warning shown when a submission had more than
-// maxJobsPerImage jobs.
+// maxJobsPerSubmit jobs.
 func ignoredWarning(sent, ignored int) string {
 	return fmt.Sprintf("%d vacancies were sent but only the first %d are processed; the remaining %d were not included. "+
-		"Upload them as a separate image before finishing, or earlier vacancies of this source may be closed when the upload is finished.",
-		sent, maxJobsPerImage, ignored)
+		"Submit them in the next call before finishing, or earlier vacancies of this source may be closed when the upload is finished.",
+		sent, maxJobsPerSubmit, ignored)
 }
 
 // confirmationMessage renders the jobs and source for the confirmation form.
@@ -277,7 +295,7 @@ type failedVacancyOutput struct {
 
 // Values of submitNewspaperVacanciesOutput.NextStep.
 const (
-	nextStepContinue = "continue"        // the user chose to upload another image
+	nextStepContinue = "continue"        // the user chose to submit more
 	nextStepFinished = "finished"        // the user chose to finish and the session is closed
 	nextStepAskUser  = "ask_user"        // no answer was collected: ask the user in the chat
 	nextStepResubmit = "resubmit_failed" // some jobs were not saved: fix and submit them again
@@ -287,13 +305,13 @@ type submitNewspaperVacanciesOutput struct {
 	Message      string                       `json:"message"`
 	Source       string                       `json:"source"`
 	CrawlerRunID uint                         `json:"crawler_run_id"`
-	Submitted    int                          `json:"submitted" jsonschema:"number of jobs sent for processing, including any that failed; jobs dropped for the 20-job limit are not counted"`
+	Submitted    int                          `json:"submitted" jsonschema:"number of jobs sent for processing, including any that failed; jobs dropped for the 10-job limit are not counted"`
 	SavedCount   int                          `json:"saved_count" jsonschema:"number of jobs that did not fail: saved, or matched an existing duplicate"`
 	FailedCount  int                          `json:"failed_count"`
 	Failed       []failedVacancyOutput        `json:"failed,omitempty"`
-	Warning      string                       `json:"warning,omitempty" jsonschema:"set if more than 20 jobs were sent: tell the user and ask them to upload the dropped ones as a separate image"`
-	IgnoredCount int                          `json:"ignored_count,omitempty" jsonschema:"number of jobs dropped because only the first 20 are processed"`
-	Interrupted  bool                         `json:"interrupted,omitempty" jsonschema:"true if the upload was stopped before it finished; the jobs under 'failed' were not all rejected, some were never processed. Submit this image's jobs again"`
+	Warning      string                       `json:"warning,omitempty" jsonschema:"set if more than 10 jobs were sent: the rest were dropped; submit those dropped jobs in the next call"`
+	IgnoredCount int                          `json:"ignored_count,omitempty" jsonschema:"number of jobs dropped because only the first 10 are processed"`
+	Interrupted  bool                         `json:"interrupted,omitempty" jsonschema:"true if the upload was stopped before it finished; the jobs under 'failed' were not all rejected, some were never processed. Submit this batch's jobs again"`
 	NextStep     string                       `json:"next_step" jsonschema:"continue, finished, ask_user or resubmit_failed"`
 	Finish       *finishNewspaperUploadOutput `json:"finish,omitempty" jsonschema:"set when the user chose Finish: the result of closing the session"`
 	FinishError  string                       `json:"finish_error,omitempty" jsonschema:"set if the user chose Finish but the session could not be finished; call finish_newspaper_upload"`
@@ -444,7 +462,7 @@ func newSubmitOutput(source string, submitted int, failures []ingestion.FailedJo
 		out.Message = "The upload was stopped before it finished (the server is shutting down or the connection was lost). " +
 			"'saved_count' jobs were saved or matched an existing duplicate. The jobs listed under 'failed' were not saved: " +
 			"some were rejected, and others did not finish because the upload was stopped; each entry's 'error' says which. " +
-			"Submit this image's jobs again: jobs already saved are recognised as duplicates, so nothing is saved twice, " +
+			"Submit this batch's jobs again: jobs already saved are recognised as duplicates, so nothing is saved twice, " +
 			"and a rejected job will fail again unless it is corrected first. Nothing earlier was closed, so submitting only the failed jobs is also fine."
 	}
 	for _, f := range failures {
@@ -589,7 +607,7 @@ const (
 // without an explicit Finish.
 func askContinueOrFinish(ctx context.Context, session *mcp.ServerSession, saved int) string {
 	res, err := session.Elicit(ctx, &mcp.ElicitParams{
-		Message: fmt.Sprintf("Saved %d vacancies. Upload another image, or finish this upload? "+
+		Message: fmt.Sprintf("Saved %d vacancies. Submit more, or finish this upload? "+
 			"Finishing closes earlier vacancies of this source that were not in any image of this session.", saved),
 		RequestedSchema: formSchema(map[string]any{
 			"decision": map[string]any{
@@ -612,8 +630,22 @@ func askContinueOrFinish(ctx context.Context, session *mcp.ServerSession, saved 
 	return nextStepAskUser
 }
 
+// nextStepAfterSave decides what follows a successful save. When more ads of the
+// same image are still to be submitted there is nothing to ask: the next step is
+// to continue. Otherwise the user is asked Continue or Finish, and if the client
+// cannot show the form the model asks in the chat.
+func nextStepAfterSave(ctx context.Context, req *mcp.CallToolRequest, moreFromImage bool, saved int) string {
+	if moreFromImage {
+		return nextStepContinue
+	}
+	if !clientSupportsElicitation(req) {
+		return nextStepAskUser
+	}
+	return askContinueOrFinish(ctx, req.Session, saved)
+}
+
 // finishSession ends an upload session: it closes the earlier open vacancies
-// of the source that no image of the session contained, then marks the run
+// of the source that no batch of the session contained, then marks the run
 // COMPLETED. If closing fails the run stays RUNNING so finishing can be
 // repeated; a session already COMPLETED is reported as finished.
 func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Services, crawlerRunID uint, sourceName string) (finishNewspaperUploadOutput, error) {
@@ -666,10 +698,10 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		Name: "start_newspaper_upload",
 		Description: "Start a newspaper upload session. Call this FIRST, before reading the image or any other upload tool. " +
 			"It asks the user whether they are ready to upload all job vacancies of the newspaper in one session, " +
-			"at most 20 per image, and shows a Yes / No form. On No (status 'cancelled') stop: nothing was created. " +
+			"in batches of at most 10, and shows a Yes / No form. On No (status 'cancelled') stop: nothing was created. " +
 			"On Yes (status 'started') it returns 'crawler_run_id', the session id: pass it to every " +
 			"submit_newspaper_vacancies call and to finish_newspaper_upload. If the client cannot show the form, " +
-			"this tool says so: ask the user the question in the chat and call it again with user_confirmed=true " +
+			"this tool says so: ask the user the Yes / No question (" + askFallbackHint + ") and call it again with user_confirmed=true " +
 			"only after their explicit yes. If it fails with a missing-scope error, the user may not upload " +
 			"newspaper vacancies: stop and tell them.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in startNewspaperUploadInput) (*mcp.CallToolResult, any, error) {
@@ -689,8 +721,8 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 				}, nil
 			}
 		} else if !in.UserConfirmed {
-			return nil, nil, fmt.Errorf("this client cannot show a question form: ask the user in the chat: %q "+
-				"and call this tool again with user_confirmed=true only after their explicit yes", startUploadQuestion)
+			return nil, nil, fmt.Errorf("this client cannot show a question form. Ask the user: %q with the options Yes and No. %s "+
+				"Then call this tool again with user_confirmed=true only after their explicit yes", startUploadQuestion, askFallbackHint)
 		}
 
 		run, err := svcs.CrawlerRuns.CreateCrawlerRun(ctx)
@@ -700,10 +732,10 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		return nil, startNewspaperUploadOutput{
 			Status:          "started",
 			CrawlerRunID:    run.ID,
-			MaxJobsPerImage: maxJobsPerImage,
-			Message: "Upload session started. Ask the user to upload the first image (at most 20 vacancies per image; " +
-				"a page with more ads must be split into several images). Then extract its jobs, call select_manual_source " +
-				"once for the session, and call submit_newspaper_vacancies with this crawler_run_id.",
+			MaxJobsPerImage: maxJobsPerSubmit,
+			Message: "Upload session started. Ask the user to upload the first image. Read its ads in batches of at most 10, " +
+				"call select_manual_source once for the session, then call submit_newspaper_vacancies with this crawler_run_id " +
+				"for each batch, one batch per call. " + showBatchReminder,
 		}, nil
 	})
 
@@ -713,7 +745,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"Call this once per upload session, after start_newspaper_upload and after extracting the jobs of the first image. " +
 			"It shows the user a select box of the active " +
 			"manual sources; pass the returned 'source' to submit_newspaper_vacancies. If the client cannot show " +
-			"a select box, the result has status 'choose_in_chat' and a list of sources: ask the user to pick one " +
+			"a select box, the result has status 'choose_in_chat' and a list of sources: ask the user to pick one (" + askFallbackHint + ") " +
 			"of exactly those names. The user may only choose a listed source - never invent or guess one. " +
 			"Status 'cancelled' means the user closed the select box without choosing: stop and relay the " +
 			"'message'. If no source matches, relay the 'message' to the user. If it fails with a " +
@@ -748,7 +780,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if clientSupportsElicitation(req) {
 			switch status, chosen := askForSource(ctx, req.Session, names); status {
 			case sourceSelected:
-				return nil, selectManualSourceOutput{Status: "selected", Source: chosen, Message: "Source selected."}, nil
+				return nil, selectManualSourceOutput{Status: "selected", Source: chosen, Message: "Source selected. " + showBatchReminder}, nil
 			case sourceCancelled:
 				return nil, selectManualSourceOutput{
 					Status:  "cancelled",
@@ -762,22 +794,24 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		return nil, selectManualSourceOutput{
 			Status:  "choose_in_chat",
 			Sources: list,
-			Message: "Ask the user to pick one of these sources. " + noMatchingSourceMessage,
+			Message: "Ask the user to pick one of these sources. " + askFallbackHint + " " + noMatchingSourceMessage,
 		}, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "submit_newspaper_vacancies",
-		Description: "Submit the job vacancies of ONE newspaper image, as part of an upload session started with " +
+		Description: "Submit one batch of job vacancies from a newspaper image, as part of an upload session started with " +
 			"start_newspaper_upload, for deduplication, classification, and storage in the labour market database. " +
 			"This tool does not read images itself - before calling it, read the uploaded newspaper image yourself and " +
 			"extract each job's employer, role, location, and description.\n\n" +
-			"Workflow: (1) extract the jobs from the image, (2) on the first image of the session call " +
-			"select_manual_source so the user chooses the newspaper as the source, (3) show the extracted jobs and the chosen " +
-			"source in the chat as a readable list or table, (4) call this tool with the session's crawler_run_id. " +
-			"It shows the user a Yes / No / Edit form and saves only on Yes. At most 20 jobs are processed per call: " +
-			"extra jobs are dropped and the result has a 'warning' and 'ignored_count' - tell the user and ask them to " +
-			"upload the dropped ads as a separate image.\n\n" +
+			"Workflow: an image usually has more than 10 ads, so work through it in batches of at most 10: (1) extract the " +
+			"next batch of jobs, (2) on the first batch of the session call select_manual_source so the user chooses the " +
+			"newspaper as the source, (3) show the batch and the chosen source in the chat as a readable list or table, " +
+			"(4) call this tool with the session's crawler_run_id, one batch per call, then repeat for the next batch until " +
+			"every ad on the image has been submitted. Set more_jobs_from_this_image=true on every batch except the last one " +
+			"of the image, so the user is only asked Continue or Finish once per image. It shows the user a Yes / No / Edit form and saves only on Yes. At most " +
+			"10 jobs are processed per call: extra jobs are dropped and the result has a 'warning' and 'ignored_count' - " +
+			"submit the dropped jobs in the next call.\n\n" +
 			"Results: status 'cancelled' means the user chose No - stop, nothing was saved. Status " +
 			"'edits_requested' means the user chose Edit - apply their 'edits' to the jobs (if 'edits' " +
 			"is empty, unclear or doesn't match any job, ask the user in chat what they meant instead of " +
@@ -789,17 +823,18 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"and 'next_step' - tell the user how many were saved (saved_count, which includes jobs that matched an existing " +
 			"duplicate) and list any that failed. This tool never closes earlier vacancies by itself; that happens only when the " +
 			"session is finished. After saving it asks the user Continue or Finish, and 'next_step' says what to do: " +
-			"'continue' - ask the user for the next image and repeat with the same crawler_run_id and source; " +
+			"'continue' - the user chose Continue: submit the next batch of the image, or ask for the next image when this one is done, " +
+			"using the same crawler_run_id and source; " +
 			"'finished' - the user chose Finish, the session is closed and 'finish.reconciled_stale_jobs' is how many earlier " +
 			"vacancies of the source were closed (if above 0, tell the user; if 'finish.reconcile_note' is set, tell the user " +
-			"what it says); 'ask_user' - the form could not be answered: ask the user in the chat whether to upload another " +
-			"image or finish, and to finish call finish_newspaper_upload; 'resubmit_failed' - some jobs were not saved: tell the " +
+			"what it says); 'ask_user' - the form could not be answered: ask the user whether to submit more or finish, " +
+			"with the options Continue and Finish (" + askFallbackHint + ") and to finish call finish_newspaper_upload; 'resubmit_failed' - some jobs were not saved: tell the " +
 			"user, and call this tool again with those jobs corrected (nothing earlier was closed, so resubmitting only the " +
 			"failed jobs is fine). If 'interrupted' is true the upload was stopped before it finished: tell the user, and call " +
-			"this tool again with this image's jobs (jobs already saved are recognised as duplicates, so nothing is saved twice). " +
+			"this tool again with this batch's jobs (jobs already saved are recognised as duplicates, so nothing is saved twice). " +
 			"If it fails because the session has ended, tell the user the session ended and start a new one.\n\n" +
-			"If the client cannot show the form, this tool says so: then ask the user in chat and call " +
-			"it again with user_confirmed=true only after their explicit yes.\n\n" +
+			"If the client cannot show the form, this tool says so: then show the batch in the chat, ask the user " +
+			"Yes / No / Edit (" + askFallbackHint + ") and call it again with user_confirmed=true only after their explicit yes.\n\n" +
 			"IMPORTANT: never invent a source name - it must be one returned by select_manual_source.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in submitNewspaperVacanciesInput) (*mcp.CallToolResult, any, error) {
 		// Checked first so the user is never asked to confirm a submission
@@ -824,7 +859,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			return nil, nil, toolErrorUnlessUser("submit_newspaper_vacancies", err)
 		}
 
-		// Only the first maxJobsPerImage jobs are processed; the rest are dropped
+		// Only the first maxJobsPerSubmit jobs are processed; the rest are dropped
 		// with a warning, not rejected.
 		jobs, ignored := limitJobs(in.Jobs)
 		warning := ""
@@ -861,8 +896,9 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			}
 		} else if !in.UserConfirmed {
 			return nil, nil, fmt.Errorf(
-				"this client cannot show a confirmation form: show the extracted jobs to the user in the chat, " +
-					"get their explicit yes, then call this tool again with user_confirmed=true")
+				"this client cannot show a confirmation form: show the extracted jobs to the user in the chat, then ask " +
+					"Save these vacancies? with the options Yes, No and Edit. " + askFallbackHint +
+					" Call this tool again with user_confirmed=true only after their explicit yes")
 		}
 
 		runID := in.CrawlerRunID
@@ -904,13 +940,14 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		// Some jobs were not saved: the model reports them and resubmits. Earlier
 		// vacancies are only closed when the session is finished, so this is safe.
 		if interrupted || len(failures) > 0 {
+			out.Message += " " + showBatchReminder
 			out.NextStep = nextStepResubmit
 			return nil, out, nil
 		}
 
-		out.NextStep = nextStepAskUser
-		if clientSupportsElicitation(req) {
-			out.NextStep = askContinueOrFinish(ctx, req.Session, out.SavedCount)
+		out.NextStep = nextStepAfterSave(ctx, req, in.MoreJobsFromThisImage, out.SavedCount)
+		if out.NextStep != nextStepFinished {
+			out.Message += " " + showBatchReminder
 		}
 		if out.NextStep == nextStepFinished {
 			fin, err := finishSession(ctx, budget, svcs, runID, source.Name)
