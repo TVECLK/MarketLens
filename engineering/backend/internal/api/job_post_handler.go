@@ -3,7 +3,7 @@ package api
 import (
 	"errors"
 	"marketlens-go-backend/internal/ingestion"
-	"marketlens-go-backend/internal/repositories"
+	"marketlens-go-backend/internal/service"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -130,7 +130,7 @@ func (h *Handler) ReconcileStaleVacanciesHandler(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		if errors.Is(err, repositories.ErrRunNotRunning) {
+		if errors.Is(err, service.ErrRunNotRunning) {
 			respondError(c, http.StatusConflict, "crawler run is not RUNNING; nothing was reconciled", err)
 			return
 		}
