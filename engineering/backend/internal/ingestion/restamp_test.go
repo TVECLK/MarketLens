@@ -115,3 +115,49 @@ func TestProcessBatch_DuplicateRestamp(t *testing.T) {
 		})
 	}
 }
+
+// TestProcessBatch_PrefersOwnSourceDuplicate checks that when an ad matches
+// both another source's job and a job of its own source, the own job is the one
+// that is re-stamped, even if the other source's job is stored first. Otherwise
+// finishing the session would close a vacancy the user just submitted.
+func TestProcessBatch_PrefersOwnSourceDuplicate(t *testing.T) {
+	const (
+		storedRun   = 100
+		incomingRun = 200
+	)
+	db := setupDB(t)
+	if err := db.Create(&models.Source{Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}).Error; err != nil {
+		t.Fatalf("seed source: %v", err)
+	}
+	// The other source's job is stored first, so it is the first candidate.
+	otherJob := seedSourceJob(t, db, sourceIDOf(t, db, "Ikman"), storedRun)
+	ownJob := seedSourceJob(t, db, sourceIDOf(t, db, "Daily News"), storedRun)
+
+	svc := newIngestionService(t, db, func(string) string {
+		t.Error("the LLM was called for a duplicate")
+		return "{}"
+	})
+	incoming := ceylonJob
+	incoming.JobID, incoming.Source, incoming.CrawlerRunID = "dup", "Daily News", incomingRun
+
+	if failures := svc.ProcessBatch(t.Context(), []ingestion.RawJobInput{incoming}); len(failures) != 0 {
+		t.Fatalf("unexpected failures: %+v", failures)
+	}
+
+	runOf := func(jobID uint) uint {
+		var meta models.JobMetaData
+		if err := db.Where("job_post_id = ?", jobID).First(&meta).Error; err != nil || meta.CrawlerRunID == nil {
+			t.Fatalf("load job %d: %v", jobID, err)
+		}
+		return *meta.CrawlerRunID
+	}
+	if got := runOf(ownJob); got != incomingRun {
+		t.Errorf("the ad's own job has run %d, want %d: it was not re-stamped", got, incomingRun)
+	}
+	if got := runOf(otherJob); got != storedRun {
+		t.Errorf("the other source's job has run %d, want %d: it must be left alone", got, storedRun)
+	}
+	if got := countRows(t, db, &models.JobPost{}); got != 2 {
+		t.Errorf("%d job rows, want 2: a duplicate must not be saved again", got)
+	}
+}

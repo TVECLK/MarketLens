@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"marketlens-go-backend/internal/ingestion"
+	"marketlens-go-backend/internal/models"
 )
 
 const (
@@ -211,7 +212,7 @@ func TestCheckDuplicate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GenerateMinHashAndLSH(incoming) error: %v", err)
 			}
-			isDuplicate, matchedID, _, err := ingestion.CheckDuplicate(context.Background(), svcs.JobPosts, newLSH, newSig, tt.incoming.Location, 0.65)
+			isDuplicate, matchedID, _, err := ingestion.CheckDuplicate(context.Background(), svcs.JobPosts, newLSH, newSig, tt.incoming.Location, 0.65, 0)
 			if err != nil {
 				t.Fatalf("CheckDuplicate() error: %v", err)
 			}
@@ -223,6 +224,64 @@ func TestCheckDuplicate(t *testing.T) {
 			}
 			if !tt.wantDuplicate && matchedID != 0 {
 				t.Errorf("expected no matched job ID, got %d", matchedID)
+			}
+		})
+	}
+}
+
+// TestCheckDuplicate_PrefersSameSource checks which job is returned when an
+// incoming ad matches jobs of two sources. The match from the ad's own source
+// wins even if another source's job is stored first; a cross-source match is
+// used only when there is no same-source match.
+func TestCheckDuplicate_PrefersSameSource(t *testing.T) {
+	text := ingestion.JobData{
+		Employer: ceylonJob.Employer, JobRole: ceylonJob.JobRole,
+		Location: ceylonJob.Location, Description: ceylonJob.Description,
+	}
+	sig, lsh, err := ingestion.GenerateMinHashAndLSH(text, numPerm, numBands)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+
+	tests := []struct {
+		name         string
+		seedOrder    []string // sources whose matching job is stored, in this order
+		incomingFrom string
+		noPreference bool // pass 0 as the incoming source
+		wantFrom     string
+	}{
+		{"other source stored first, same source second", []string{"Ikman", "Daily News"}, "Daily News", false, "Daily News"},
+		{"same source stored first, other source second", []string{"Daily News", "Ikman"}, "Daily News", false, "Daily News"},
+		{"only another source matches: it is returned", []string{"Ikman"}, "Daily News", false, "Ikman"},
+		{"only the same source matches", []string{"Daily News"}, "Daily News", false, "Daily News"},
+		{"no preference keeps the first match", []string{"Ikman", "Daily News"}, "Daily News", true, "Ikman"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := setupDB(t)
+			if err := db.Create(&models.Source{Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}).Error; err != nil {
+				t.Fatalf("seed source: %v", err)
+			}
+			svcs := newServices(db)
+
+			jobBySource := map[string]uint{}
+			for _, name := range tt.seedOrder {
+				jobBySource[name] = seedSourceJob(t, db, sourceIDOf(t, db, name), 100)
+			}
+
+			var incomingID uint
+			if !tt.noPreference {
+				incomingID = sourceIDOf(t, db, tt.incomingFrom)
+			}
+			isDup, matched, matchedSource, err := ingestion.CheckDuplicate(context.Background(), svcs.JobPosts, lsh, sig, text.Location, 0.65, incomingID)
+			if err != nil {
+				t.Fatalf("CheckDuplicate() error: %v", err)
+			}
+			if !isDup || matched != jobBySource[tt.wantFrom] {
+				t.Errorf("matched job %d (duplicate %v), want job %d of %s", matched, isDup, jobBySource[tt.wantFrom], tt.wantFrom)
+			}
+			if matchedSource == nil || *matchedSource != sourceIDOf(t, db, tt.wantFrom) {
+				t.Errorf("matched source = %v, want %s", matchedSource, tt.wantFrom)
 			}
 		})
 	}

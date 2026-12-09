@@ -198,7 +198,7 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 
-		isDuplicate, matchedJobID, matchedSourceID, err := CheckDuplicate(ctx, s.jobPosts, lshIndexes, sig, raw.Location, s.jaccardThreshold)
+		isDuplicate, matchedJobID, matchedSourceID, err := CheckDuplicate(ctx, s.jobPosts, lshIndexes, sig, raw.Location, s.jaccardThreshold, sources[raw.Source].ID)
 		if err != nil {
 			failures = append(failures, FailedJob{
 				JobID:      raw.JobID,
