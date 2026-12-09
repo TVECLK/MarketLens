@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 import main
+from crawlers import CrawlResult
 from fake_sources import SOURCE_A, SOURCE_B, SOURCE_C, UNREGISTERED_SOURCE
 
 
@@ -38,6 +39,46 @@ async def test_run_crawler_returns_none_when_crawler_returns_no_crawl_result(
     result = await manager._run_crawler(SOURCE_A, 1, MagicMock())
 
     assert result is None
+
+
+async def test_run_crawler_logs_the_counts_of_a_crawler_that_opens_every_ad(
+    manager, make_crawler_class, caplog
+):
+    result = CrawlResult(
+        source_name=SOURCE_A, jobs_attempted=12, jobs_failed=2, usable_jobs=10
+    )
+    manager._registry = {SOURCE_A: make_crawler_class(SOURCE_A, result=result)}
+
+    with caplog.at_level(logging.INFO, logger="utils.crawler_run_manager"):
+        await manager._run_crawler(SOURCE_A, 1, MagicMock())
+
+    assert (
+        f"Finished crawler: {SOURCE_A} (12 jobs attempted, 2 failed, 10 usable)"
+        in caplog.text
+    )
+    assert "listed" not in caplog.text
+
+
+async def test_run_crawler_logs_the_listing_of_an_incremental_crawl(
+    manager, make_crawler_class, caplog
+):
+    result = CrawlResult(
+        source_name=SOURCE_A,
+        jobs_attempted=40,
+        jobs_failed=1,
+        usable_jobs=39,
+        ads_listed=500,
+        ads_known=460,
+    )
+    manager._registry = {SOURCE_A: make_crawler_class(SOURCE_A, result=result)}
+
+    with caplog.at_level(logging.INFO, logger="utils.crawler_run_manager"):
+        await manager._run_crawler(SOURCE_A, 1, MagicMock())
+
+    assert (
+        f"Finished crawler: {SOURCE_A} (500 ads listed, 460 already stored, 40 new; "
+        "40 jobs attempted, 1 failed, 39 usable)"
+    ) in caplog.text
 
 
 async def test_run_crawler_returns_none_when_crawler_raises(manager):

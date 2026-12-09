@@ -118,7 +118,7 @@ class TestFetchAccessToken:
             "grant_type": "client_credentials",
             "scope": (
                 "crawler:runs crawler:complete crawler:batch-save crawler:reconcile "
-                "crawler:sources"
+                "crawler:sources crawler:seen"
             ),
             "resource": "https://resource.test",
         }

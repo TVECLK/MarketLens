@@ -300,7 +300,7 @@ existing code into `discover` and `fetch_details`. Sources are listed in migrati
 
 | Order | Crawler | `external_id` | `discover` | `fetch_details` (only for new ads) |
 |---|---|---|---|---|
-| 1 | topjobs | Job number, e.g. `0001577757` | The 6 listing pages through `_parse_listing_html` | Go to the ad's listing page, click its row, popup, screenshot, OCR |
+| 1 | topjobs | Job number, e.g. `0001577757` | The listing pages (about 5) over HTTP, through `_parse_listing_html` | Open the ad URL in its own tab, screenshot, OCR |
 | 2 | ikman | Ad slug, e.g. `warehouse-assistant-colombo-colombo-77` | The listing-page loop that builds `all_detail_urls` | `arun_many` on the new ads' URLs |
 | 3 | governmentjobs | ID in the `image-view.php` link | The listing-page loop | Image page and OCR |
 | 4 | xpressjobs | `jobId` from the search API | The `searchJobs` paging loop | `publishedJob?jobId=` call |
@@ -309,10 +309,12 @@ existing code into `discover` and `fetch_details`. Sources are listed in migrati
 Notes per crawler:
 
 - **topjobs.** The job number is the third argument of the row's
-  `onclick="createAlert(...)"`. Code that reads it exists only on the
-  `choreo/deployment-test` branch, so bring it to `main` first. Today the popup loop runs
-  inside the page loop. It moves out: `discover` reads all 6 pages, then `fetch_details`
-  groups the new ads by page, opens each page once, and clicks only those rows.
+  `onclick="createAlert(...)"` (the first is only the row's position on the page). The
+  crawler takes the `choreo/deployment-test` approach: `discover` fetches the listing
+  pages over HTTP, and each row's ad URL is built from its `createAlert` arguments.
+  `fetch_details` opens only the new ads, each in a tab of its own, so no row has to be
+  clicked. `session()` holds the HTTP client and the browser, and the browser session is
+  replaced every `BROWSER_RECYCLE_AFTER` ads or after 5 failures in a row.
 - **ikman.** Take the slug from the link path after `/en/ad/`, without any query string.
   `session()` opens the one `AsyncWebCrawler` with today's `BrowserConfig`, including
   `max_pages_before_recycle`, and both steps use it. The total-page count and its failure
