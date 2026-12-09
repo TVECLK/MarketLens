@@ -532,6 +532,14 @@ func toolErrorUnlessUser(publicMessage string, err error) error {
 	return toolError(publicMessage, err)
 }
 
+// finishErrorText is the text of an error from finishing a session, safe to put
+// in a tool result: a user-facing error keeps its guidance, and anything else
+// (a database error, say) becomes a generic internal error and is logged, so
+// table names and driver messages never reach the client.
+func finishErrorText(err error) string {
+	return toolErrorUnlessUser("finish_newspaper_upload", err).Error()
+}
+
 // callerID is the token subject of the user making the request. It owns the
 // upload sessions the user starts, and only that user may submit to or finish
 // them.
@@ -1088,7 +1096,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			fin, err := finishSession(ctx, budget, svcs, runID, source, userID)
 			if err != nil {
 				out.NextStep = nextStepAskUser
-				out.FinishError = err.Error()
+				out.FinishError = finishErrorText(err)
 				return nil, out, nil
 			}
 			out.Finish = &fin

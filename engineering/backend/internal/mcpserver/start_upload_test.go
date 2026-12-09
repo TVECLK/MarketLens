@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -632,4 +633,26 @@ func TestBuildRawJobs(t *testing.T) {
 	if again[0].JobID == raw[0].JobID {
 		t.Error("two submissions of one session produced the same job id")
 	}
+}
+
+func TestFinishErrorText(t *testing.T) {
+	t.Run("a user-facing error keeps its guidance", func(t *testing.T) {
+		err := userErrorf("upload session %d has ended - call start_newspaper_upload to start a new one", 7)
+		if got := finishErrorText(err); got != err.Error() {
+			t.Errorf("finishErrorText = %q, want %q", got, err.Error())
+		}
+	})
+
+	t.Run("an internal error is replaced by a generic one", func(t *testing.T) {
+		internal := errors.New(`ERROR: relation "crawler_runs" does not exist (SQLSTATE 42P01)`)
+		got := finishErrorText(internal)
+		for _, leaked := range []string{"crawler_runs", "SQLSTATE", "relation"} {
+			if strings.Contains(got, leaked) {
+				t.Errorf("finishErrorText = %q leaks %q", got, leaked)
+			}
+		}
+		if got != "finish_newspaper_upload: internal error" {
+			t.Errorf("finishErrorText = %q, want the generic internal error", got)
+		}
+	})
 }
