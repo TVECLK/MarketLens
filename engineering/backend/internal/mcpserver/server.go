@@ -85,6 +85,24 @@ const newspaperInstructions = `Newspaper vacancy upload workflow. All vacancies 
 5. Asking the user when the client cannot show the server's own forms. Some clients cannot show the Yes / No, source, Yes / No / Edit and Continue / Finish forms; the tool then says so (or returns status choose_source, or next_step ask_user). Ask the same question in this order: first with your client's tappable multiple-choice question tool if you have one (for example AskUserQuestion), offering exactly the options the tool names (Yes / No; the source names; Yes / No / Edit; Continue / Finish); only if you have no such tool, or there are more options than it allows, write the options out in the chat and let the user reply. Then continue as if the form had been answered; for the confirmation, call submit_newspaper_vacancies again with user_confirmed=true, and for the start question call start_newspaper_upload again with user_confirmed=true, only after the user's explicit yes.
 Never save without the user's explicit Yes, never finish a session the user did not ask to finish, and never set user_confirmed on your own.`
 
+type options struct {
+	activeSessionWindow time.Duration
+}
+
+// Option changes a setting of the server built by New.
+type Option func(*options)
+
+// WithActiveSessionWindow sets how long a running newspaper upload session that
+// has saved jobs blocks another session for the same source. A zero or negative
+// value keeps the default.
+func WithActiveSessionWindow(d time.Duration) Option {
+	return func(o *options) {
+		if d > 0 {
+			o.activeSessionWindow = d
+		}
+	}
+}
+
 // verifyFunc verifies a raw bearer token and returns the token info the MCP
 // SDK needs. Errors wrapping auth.ErrJWKSUnavailable become 503; any other
 // error becomes 401.
@@ -192,7 +210,12 @@ func bridgeTokenInfo(next http.Handler) http.Handler {
 // submission in progress then stops retrying and is cut off after
 // drainWorkBudget, so it can close its crawler run and answer before
 // shutdownGracePeriod runs out.
-func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService) *mcp.Server {
+func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, opts ...Option) *mcp.Server {
+	cfg := options{activeSessionWindow: defaultActiveSessionWindow}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "marketlens-mcp",
 		Version: "v1.0.0",
@@ -201,7 +224,7 @@ func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingesti
 	registerLookupTools(server, svcs)
 	registerHierarchyTools(server, svcs)
 	registerAnalysisTools(server, svcs)
-	registerManualUploadTools(server, shutdown, svcs, ingestionSvc)
+	registerManualUploadTools(server, shutdown, svcs, ingestionSvc, cfg.activeSessionWindow)
 
 	return server
 }

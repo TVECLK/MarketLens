@@ -58,10 +58,11 @@ const askFallbackHint = "Ask it with your client's tappable multiple-choice ques
 var startUploadQuestion = fmt.Sprintf("All job vacancies from this newspaper must be uploaded in a single session. "+
 	"They are submitted in batches of at most %d vacancies. Are you ready to proceed?", maxJobsPerSubmit)
 
-// activeSessionWindow is how long a running upload session that has saved jobs
-// keeps blocking another session for the same source. A session older than this
-// is treated as abandoned, since nothing else ever closes it.
-const activeSessionWindow = 3 * time.Hour
+// defaultActiveSessionWindow is how long a running upload session that has saved
+// jobs keeps blocking another session for the same source. A session older than
+// this is treated as abandoned, since nothing else ever closes it. It can be
+// changed with WithActiveSessionWindow (MCP_ACTIVE_SESSION_WINDOW_MINUTES).
+const defaultActiveSessionWindow = 3 * time.Hour
 
 // Values of startNewspaperUploadOutput.Status.
 const (
@@ -711,7 +712,7 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 // creating the session. The check comes before the run is created because
 // creating a run marks every other running run as failed, which would end the
 // other person's session.
-func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, in startNewspaperUploadInput) (startNewspaperUploadOutput, error) {
+func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, in startNewspaperUploadInput, window time.Duration) (startNewspaperUploadOutput, error) {
 	if canAsk {
 		ready, err := askYesNo(ctx, session, startUploadQuestion, "Ready to proceed?")
 		if err != nil {
@@ -730,7 +731,7 @@ func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, s
 		return out, err
 	}
 
-	startedAt, err := svcs.CrawlerRuns.ActiveManualSession(ctx, source.Name, time.Now().Add(-activeSessionWindow))
+	startedAt, err := svcs.CrawlerRuns.ActiveManualSession(ctx, source.Name, time.Now().Add(-window))
 	if err != nil {
 		return startNewspaperUploadOutput{}, err
 	}
@@ -813,7 +814,7 @@ func chooseStartSource(ctx context.Context, session *mcp.ServerSession, canAsk b
 // cancelled when the process starts shutting down; a submission in progress
 // then stops retrying, and all ingestion is cut off drainWorkBudget after
 // shutdown began, however late each submission started.
-func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService) {
+func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, activeSessionWindow time.Duration) {
 	budget := newDrainBudget(shutdown, drainWorkBudget)
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -836,7 +837,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if !hasScope(req, submitNewspaperVacanciesScope) {
 			return nil, nil, errMissingUploadScope
 		}
-		out, err := startUpload(ctx, req.Session, clientSupportsElicitation(req), svcs, in)
+		out, err := startUpload(ctx, req.Session, clientSupportsElicitation(req), svcs, in, activeSessionWindow)
 		if err != nil {
 			return nil, nil, toolErrorUnlessUser("start_newspaper_upload", err)
 		}

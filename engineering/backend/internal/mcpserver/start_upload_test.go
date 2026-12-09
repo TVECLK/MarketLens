@@ -72,14 +72,20 @@ func runStatus(t *testing.T, db *gorm.DB, id uint) string {
 	return run.Status
 }
 
-// startViaClient runs startUpload on an in-memory server whose client answers
-// the forms with the given results, and returns the output.
+// startViaClient runs startUpload with the default window; see startViaClientWindow.
 func startViaClient(t *testing.T, svcs *service.Services, canAsk bool, in startNewspaperUploadInput, forms ...*mcp.ElicitResult) (startNewspaperUploadOutput, error) {
+	t.Helper()
+	return startViaClientWindow(t, svcs, canAsk, in, defaultActiveSessionWindow, forms...)
+}
+
+// startViaClientWindow runs startUpload on an in-memory server whose client
+// answers the forms with the given results, and returns the output.
+func startViaClientWindow(t *testing.T, svcs *service.Services, canAsk bool, in startNewspaperUploadInput, window time.Duration, forms ...*mcp.ElicitResult) (startNewspaperUploadOutput, error) {
 	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "probe"},
 		func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
-			out, err := startUpload(ctx, req.Session, canAsk, svcs, in)
+			out, err := startUpload(ctx, req.Session, canAsk, svcs, in, window)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -283,4 +289,57 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 			t.Errorf("%d run(s) created, want 0", got)
 		}
 	})
+}
+
+// TestStartUpload_WindowIsConfigurable checks that the window passed in decides
+// whether an earlier session still blocks: the same 90-minute-old session blocks
+// with a 3-hour window and does not with a 1-hour window.
+func TestStartUpload_WindowIsConfigurable(t *testing.T) {
+	tests := []struct {
+		name       string
+		window     time.Duration
+		wantStatus string
+	}{
+		{"window longer than the session's age: blocked", 3 * time.Hour, startSourceBusy},
+		{"window shorter than the session's age: allowed", time.Hour, startStarted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svcs, db := startTestServices(t)
+			src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+			seedRunWithJob(t, db, "RUNNING", time.Now().Add(-90*time.Minute), &src)
+
+			out, err := startViaClientWindow(t, svcs, false, startNewspaperUploadInput{Source: "Daily News", UserConfirmed: true}, tt.window)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if out.Status != tt.wantStatus {
+				t.Errorf("status = %q, want %q", out.Status, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestWithActiveSessionWindow(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		want time.Duration
+	}{
+		{"default when no option is given", nil, defaultActiveSessionWindow},
+		{"the option sets the window", []Option{WithActiveSessionWindow(90 * time.Minute)}, 90 * time.Minute},
+		{"zero keeps the default", []Option{WithActiveSessionWindow(0)}, defaultActiveSessionWindow},
+		{"negative keeps the default", []Option{WithActiveSessionWindow(-time.Hour)}, defaultActiveSessionWindow},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := options{activeSessionWindow: defaultActiveSessionWindow}
+			for _, opt := range tt.opts {
+				opt(&cfg)
+			}
+			if cfg.activeSessionWindow != tt.want {
+				t.Errorf("window = %v, want %v", cfg.activeSessionWindow, tt.want)
+			}
+		})
+	}
 }

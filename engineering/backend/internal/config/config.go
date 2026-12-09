@@ -27,6 +27,9 @@ type DBConfig struct {
 type MCPConfig struct {
 	ResourceID    string
 	PublicBaseURL string
+	// ActiveSessionWindow is how long a running newspaper upload session that
+	// has saved jobs blocks another session for the same source.
+	ActiveSessionWindow time.Duration
 }
 
 // Validate reports missing or malformed MCP settings. PublicBaseURL is put
@@ -136,8 +139,9 @@ func LoadConfig() *Config {
 			MetadataCacheTTL: time.Duration(envIntOrDefault("INGESTION_METADATA_CACHE_TTL_MINUTES", 30)) * time.Minute,
 		},
 		MCP: MCPConfig{
-			ResourceID:    os.Getenv("MCP_RESOURCE_ID"),
-			PublicBaseURL: os.Getenv("MCP_PUBLIC_BASE_URL"),
+			ResourceID:          os.Getenv("MCP_RESOURCE_ID"),
+			PublicBaseURL:       os.Getenv("MCP_PUBLIC_BASE_URL"),
+			ActiveSessionWindow: time.Duration(envPositiveIntOrDefault("MCP_ACTIVE_SESSION_WINDOW_MINUTES", 180)) * time.Minute,
 		},
 		Server: ServerConfig{
 			Port:       envOrDefault("PORT", "8080"),
@@ -166,6 +170,15 @@ func envIntOrDefault(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+// envPositiveIntOrDefault is envIntOrDefault, but a zero or negative value also
+// falls back to def, for settings where such a value would make no sense.
+func envPositiveIntOrDefault(key string, def int) int {
+	if n := envIntOrDefault(key, def); n > 0 {
+		return n
+	}
+	return def
 }
 
 // envFloatOrDefault reads a float env var, falling back to def if it's

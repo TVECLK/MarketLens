@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMCPConfigValidate(t *testing.T) {
@@ -72,6 +73,28 @@ func TestMCPConfigValidate(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "s3cret") {
 				t.Errorf("error %q leaks the password", err)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_ActiveSessionWindow(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string // "" leaves the variable unset
+		want  time.Duration
+	}{
+		{"unset uses the default of 3 hours", "", 3 * time.Hour},
+		{"a number of minutes", "90", 90 * time.Minute},
+		{"not a number uses the default", "soon", 3 * time.Hour},
+		{"zero uses the default", "0", 3 * time.Hour},
+		{"negative uses the default", "-5", 3 * time.Hour},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MCP_ACTIVE_SESSION_WINDOW_MINUTES", tt.value)
+			if got := LoadConfig().MCP.ActiveSessionWindow; got != tt.want {
+				t.Errorf("ActiveSessionWindow = %v, want %v", got, tt.want)
 			}
 		})
 	}
