@@ -497,3 +497,128 @@ func TestStore_ResolveStartConflict(t *testing.T) {
 		}
 	})
 }
+
+// replaceSession ends alice's idle session for the source and starts bob's, as
+// happens when an abandoned session is taken over. It returns both sessions.
+func replaceSession(t *testing.T, db *gorm.DB, store *repositories.Store, src uint) (first, second models.CrawlerRun) {
+	t.Helper()
+	ctx := context.Background()
+	first, _, err := store.CreateManualUploadSession(ctx, src, "alice", idleWindow)
+	if err != nil {
+		t.Fatalf("first session: %v", err)
+	}
+	setLastActivity(t, db, first.ID, idleWindow+time.Hour)
+	second, _, err = store.CreateManualUploadSession(ctx, src, "bob", idleWindow)
+	if err != nil {
+		t.Fatalf("replacement session: %v", err)
+	}
+	return first, second
+}
+
+func stampOf(t *testing.T, db *gorm.DB, jobID uint) uint {
+	t.Helper()
+	meta := loadMeta(t, db, jobID)
+	if meta.CrawlerRunID == nil {
+		t.Fatalf("job %d has no run stamp", jobID)
+	}
+	return *meta.CrawlerRunID
+}
+
+// TestStore_ReplacedSessionCannotStampJobs covers a batch that is still being
+// processed when its idle session is replaced: its writes must be refused, or
+// it would overwrite the replacement's stamps and the replacement's finish
+// would close the vacancy.
+func TestStore_ReplacedSessionCannotStampJobs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a stale re-stamp is refused and the replacement keeps the vacancy", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		first, second := replaceSession(t, db, store, src)
+
+		// The replacement submitted the same ad, so it holds the replacement's stamp.
+		job := seedActiveJob(t, db, "ad J", 1, &src, &second.ID, "bucket_j")
+
+		err := store.UpdateDuplicateJobInSession(ctx, job, first.ID)
+		if !errors.Is(err, repositories.ErrPermanentSaveFailure) {
+			t.Fatalf("err = %v, want a permanent save failure", err)
+		}
+		if got := stampOf(t, db, job); got != second.ID {
+			t.Fatalf("stamp = %d, want %d: the ended session overwrote the replacement's stamp", got, second.ID)
+		}
+
+		closed, err := store.FinishUploadSession(ctx, second.ID)
+		if err != nil || closed != 0 {
+			t.Fatalf("finishing the replacement closed %d vacancies (err %v), want 0", closed, err)
+		}
+		if loadMeta(t, db, job).EndDate != nil {
+			t.Error("the vacancy the replacement submitted was closed")
+		}
+	})
+
+	t.Run("a stale save writes nothing", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		first, _ := replaceSession(t, db, store, src)
+
+		job := &models.JobPost{
+			JobRole: "Driver", WorkMode: models.WorkModeOnsite,
+			MetaData: models.JobMetaData{SourceID: &src, CrawlerRunID: &first.ID, PostedAt: time.Now()},
+		}
+		err := store.SaveOneJobInSession(ctx, job, nil)
+		if !errors.Is(err, repositories.ErrPermanentSaveFailure) {
+			t.Fatalf("err = %v, want a permanent save failure", err)
+		}
+		if got := countRows(t, db, &models.JobPost{}, "1 = 1"); got != 0 {
+			t.Errorf("%d job(s) saved, want 0", got)
+		}
+	})
+
+	t.Run("a running session can stamp and save", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		_, second := replaceSession(t, db, store, src)
+		older := seedCrawlerRun(t, db)
+		stored := seedActiveJob(t, db, "stored", 1, &src, &older, "bucket_s")
+
+		if err := store.UpdateDuplicateJobInSession(ctx, stored, second.ID); err != nil {
+			t.Fatalf("re-stamp: %v", err)
+		}
+		if got := stampOf(t, db, stored); got != second.ID {
+			t.Errorf("stamp = %d, want %d", got, second.ID)
+		}
+		job := &models.JobPost{
+			JobRole: "Clerk", WorkMode: models.WorkModeOnsite,
+			MetaData: models.JobMetaData{SourceID: &src, CrawlerRunID: &second.ID, PostedAt: time.Now()},
+		}
+		if err := store.SaveOneJobInSession(ctx, job, nil); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+	})
+
+	t.Run("the plain writes used by crawlers do not check the run", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Rooster", models.SourceTypeAuto, true)
+		failed := seedCrawlerRun(t, db)
+		if err := db.Model(&models.CrawlerRun{}).Where("id = ?", failed).Update("status", "FAILED").Error; err != nil {
+			t.Fatalf("fail run: %v", err)
+		}
+		older := seedCrawlerRun(t, db)
+		stored := seedActiveJob(t, db, "stored", 1, &src, &older, "bucket_s")
+
+		if err := store.UpdateDuplicateJob(ctx, stored, failed); err != nil {
+			t.Errorf("a crawler's re-stamp was refused: %v", err)
+		}
+		job := &models.JobPost{
+			JobRole: "Clerk", WorkMode: models.WorkModeOnsite,
+			MetaData: models.JobMetaData{SourceID: &src, CrawlerRunID: &failed, PostedAt: time.Now()},
+		}
+		if err := store.SaveOneJob(ctx, job, nil); err != nil {
+			t.Errorf("a crawler's save was refused: %v", err)
+		}
+	})
+}

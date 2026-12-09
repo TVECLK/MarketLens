@@ -873,6 +873,23 @@ func chooseStartSource(ctx context.Context, session *mcp.ServerSession, canAsk b
 	}, true, nil
 }
 
+// errorIfSessionEnded returns the session-ended error when some jobs of a batch
+// failed and the session is no longer running, which is what happens to a batch
+// still being processed when its idle session is replaced: its writes are
+// refused. It returns nil when nothing failed, when the session is still
+// running, or when the session cannot be read (the failures are then reported
+// as they are).
+func errorIfSessionEnded(ctx context.Context, svcs *service.Services, runID uint, failures int) error {
+	if failures == 0 {
+		return nil
+	}
+	run, err := svcs.CrawlerRuns.GetUploadSession(ctx, runID)
+	if err != nil || run.Status == runStatusRunning {
+		return nil
+	}
+	return sessionEndedError(run)
+}
+
 // buildRawJobs turns one batch into ingestion input. Every job carries the
 // validated source's id as well as its name, so the job is saved under that
 // source even if the name is reassigned meanwhile. Several images share one
@@ -1079,6 +1096,13 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		out.CrawlerRunID = runID
 		out.Warning = warning
 		out.IgnoredCount = ignored
+
+		// A failure may be because the session was replaced while this batch was
+		// still being processed: say so, instead of listing per-job failures that
+		// look like bad data.
+		if err := errorIfSessionEnded(ctx, svcs, runID, len(failures)); err != nil {
+			return nil, nil, err
+		}
 
 		// Some jobs were not saved: the model reports them and resubmits. Earlier
 		// vacancies are only closed when the session is finished, so this is safe.

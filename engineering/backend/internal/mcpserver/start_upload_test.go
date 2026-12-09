@@ -656,3 +656,38 @@ func TestFinishErrorText(t *testing.T) {
 		}
 	})
 }
+
+func TestErrorIfSessionEnded(t *testing.T) {
+	svcs, db := startTestServices(t)
+	src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+	running := startSession(t, svcs, src, "alice")
+	setLastActivity(t, db, running.ID, 4*time.Hour)
+	// bob replaces alice's idle session, so the first run is FAILED.
+	replacement, _, err := svcs.CrawlerRuns.CreateManualUploadSession(context.Background(), src, "bob", defaultSessionIdleWindow)
+	if err != nil {
+		t.Fatalf("replacement: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		runID    uint
+		failures int
+		wantErr  bool
+	}{
+		{"no failures, ended session: nothing to explain", running.ID, 0, false},
+		{"failures and an ended session", running.ID, 3, true},
+		{"failures but the session is running: report them as they are", replacement.ID, 3, false},
+		{"failures and the session cannot be read: report them as they are", 9999, 3, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := errorIfSessionEnded(context.Background(), svcs, tt.runID, tt.failures)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tt.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), "ALL earlier batches") {
+				t.Errorf("error %q does not tell the model to resubmit everything", err)
+			}
+		})
+	}
+}

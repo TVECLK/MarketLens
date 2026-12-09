@@ -23,6 +23,18 @@ func (s *JobPostService) SaveOneJob(ctx context.Context, job *models.JobPost, ls
 	return s.store.SaveOneJob(ctx, job, lshIndexRecords)
 }
 
+// SaveOneJobInSession saves a job for a newspaper upload session, only if that
+// session is still running.
+func (s *JobPostService) SaveOneJobInSession(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
+	return s.store.SaveOneJobInSession(ctx, job, lshIndexRecords)
+}
+
+// UpdateDuplicateJobInSession stamps a duplicate with a newspaper upload
+// session's run, only if that session is still running.
+func (s *JobPostService) UpdateDuplicateJobInSession(ctx context.Context, jobPostID, sessionRunID uint) error {
+	return s.store.UpdateDuplicateJobInSession(ctx, jobPostID, sessionRunID)
+}
+
 func (s *JobPostService) UpdateDuplicateJob(ctx context.Context, jobPostID, crawlerRunID uint) error {
 	return s.store.UpdateDuplicateJob(ctx, jobPostID, crawlerRunID)
 }

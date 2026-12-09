@@ -232,7 +232,13 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			if !restamp {
 				continue
 			}
-			if err := s.jobPosts.UpdateDuplicateJob(ctx, matchedJobID, raw.CrawlerRunID); err != nil {
+			// A newspaper upload's run is a session that can be replaced while this
+			// batch is still being processed, so its writes re-check it under a lock.
+			update := s.jobPosts.UpdateDuplicateJob
+			if sources[srcKey].Type == models.SourceTypeManual {
+				update = s.jobPosts.UpdateDuplicateJobInSession
+			}
+			if err := update(ctx, matchedJobID, raw.CrawlerRunID); err != nil {
 				statusCode := http.StatusServiceUnavailable
 				if errors.Is(err, repositories.ErrPermanentSaveFailure) {
 					statusCode = http.StatusUnprocessableEntity
@@ -268,7 +274,11 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			})
 		}
 
-		if err := s.jobPosts.SaveOneJob(ctx, &jobPost, lshRecords); err != nil {
+		save := s.jobPosts.SaveOneJob
+		if sources[srcKey].Type == models.SourceTypeManual {
+			save = s.jobPosts.SaveOneJobInSession
+		}
+		if err := save(ctx, &jobPost, lshRecords); err != nil {
 			statusCode := http.StatusServiceUnavailable
 			if errors.Is(err, repositories.ErrPermanentSaveFailure) {
 				statusCode = http.StatusUnprocessableEntity

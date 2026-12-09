@@ -8,7 +8,36 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// lockRunningUploadSession is called inside the transaction of a job write made
+// for a newspaper upload session. It reads the session's run row with a shared
+// lock and refuses the write unless the session is still RUNNING. A batch can
+// outlive its session: ingestion checks the run once per batch, so a batch that
+// is still being processed when its idle session is replaced would otherwise
+// keep stamping jobs with the ended session's id and overwrite the stamps of
+// its replacement. CreateManualUploadSession takes the same row's update lock to
+// replace a session, so a write that holds the shared lock finishes first, and a
+// write that starts after the replacement sees FAILED and is refused. Many
+// writes can share the lock at once. Only the *InSession writes call this, so
+// web crawlers, whose runs are not upload sessions, are never checked or locked.
+func lockRunningUploadSession(tx *gorm.DB, runID uint) error {
+	var run models.CrawlerRun
+	err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+		Where("id = ? AND kind = ?", runID, models.CrawlerRunKindManualUpload).
+		Take(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return wrapSaveErr(err, "upload session lookup failed")
+	}
+	if run.Status != "RUNNING" {
+		return fmt.Errorf("%w: upload session %d is no longer running", ErrPermanentSaveFailure, runID)
+	}
+	return nil
+}
 
 func (r *Store) GetJobsByBucketKeys(ctx context.Context, bucketKeys []string) ([]models.JobPost, error) {
 	var jobs []models.JobPost
@@ -31,7 +60,24 @@ func (r *Store) GetJobsByBucketKeys(ctx context.Context, bucketKeys []string) ([
 // the job itself, then its LSH records keyed off the job's real DB id —
 // in its own transaction, isolated from every other job in the batch.
 func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
+	return r.saveOneJob(ctx, job, lshIndexRecords, false)
+}
+
+// SaveOneJobInSession is SaveOneJob for a newspaper upload session: the job is
+// not saved unless the session its crawler_run_id names is still RUNNING,
+// checked under a lock shared with the session's replacement.
+func (r *Store) SaveOneJobInSession(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
+	return r.saveOneJob(ctx, job, lshIndexRecords, true)
+}
+
+func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex, inSession bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if inSession && job.MetaData.CrawlerRunID != nil {
+			if err := lockRunningUploadSession(tx, *job.MetaData.CrawlerRunID); err != nil {
+				return err
+			}
+		}
+
 		// Employer (FirstOrCreate)
 		if job.Employer != nil && job.Employer.Name != "" {
 			var employer models.Employer
@@ -155,7 +201,23 @@ func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 // UpdateDuplicateJob records that an already-saved job was seen again in
 // crawlerRunID, in its own transaction.
 func (r *Store) UpdateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint) error {
+	return r.updateDuplicateJob(ctx, jobPostID, crawlerRunID, false)
+}
+
+// UpdateDuplicateJobInSession is UpdateDuplicateJob for a newspaper upload
+// session: the write is refused unless the session is still RUNNING, checked
+// under a lock shared with the session's replacement.
+func (r *Store) UpdateDuplicateJobInSession(ctx context.Context, jobPostID uint, sessionRunID uint) error {
+	return r.updateDuplicateJob(ctx, jobPostID, sessionRunID, true)
+}
+
+func (r *Store) updateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint, inSession bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if inSession {
+			if err := lockRunningUploadSession(tx, crawlerRunID); err != nil {
+				return err
+			}
+		}
 		if err := tx.Table("meta_data").
 			Where("job_post_id = ?", jobPostID).
 			Update("crawler_run_id", crawlerRunID).Error; err != nil {

@@ -151,3 +151,72 @@ func TestProcessBatch_SourceIDMustBeActive(t *testing.T) {
 		})
 	}
 }
+
+// TestProcessBatch_ReplacedUploadSession reproduces a batch whose newspaper
+// session is replaced while the batch is still being processed. ProcessBatch
+// caches the first successful run check for the whole batch, so the writes
+// themselves must refuse an ended session: nothing is saved, and a duplicate is
+// not stamped over the replacement's stamp.
+func TestProcessBatch_ReplacedUploadSession(t *testing.T) {
+	const replacedRun, replacementRun = 400, 401
+
+	db := setupDB(t)
+	src := models.Source{Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}
+	if err := db.Create(&src).Error; err != nil {
+		t.Fatalf("create source: %v", err)
+	}
+	newRun := func(id uint, status string) {
+		run := models.CrawlerRun{ID: id, Status: status, Kind: models.CrawlerRunKindManualUpload, SourceID: &src.ID, CreatedBy: "alice"}
+		if err := db.Create(&run).Error; err != nil {
+			t.Fatalf("create run %d: %v", id, err)
+		}
+	}
+	newRun(replacedRun, "RUNNING")
+	newRun(replacementRun, "COMPLETED") // only one run per source may be RUNNING
+
+	// The replacement session already holds an ad (J), stamped with its own run.
+	stored := seedSourceJob(t, db, src.ID, replacementRun)
+
+	// The session is replaced while the first job is being extracted: the old run
+	// ends and the replacement starts running.
+	replaced := false
+	svc := newIngestionService(t, db, func(prompt string) string {
+		if !replaced {
+			replaced = true
+			if err := db.Model(&models.CrawlerRun{}).Where("id = ?", replacedRun).Update("status", "FAILED").Error; err != nil {
+				t.Errorf("end the old session: %v", err)
+			}
+			if err := db.Model(&models.CrawlerRun{}).Where("id = ?", replacementRun).Update("status", "RUNNING").Error; err != nil {
+				t.Errorf("start the replacement: %v", err)
+			}
+		}
+		return extractionResponder(validExtractionJSON)(prompt)
+	})
+
+	newAd := rawJob("new-1", "Lanka Retail Group", "Store Manager", "Kandy, Sri Lanka",
+		"Manage daily operations, staff scheduling, and inventory for our flagship retail outlet.", "Daily News", replacedRun)
+	duplicateOfJ := ceylonJob
+	duplicateOfJ.JobID, duplicateOfJ.Source, duplicateOfJ.CrawlerRunID = "dup-1", "Daily News", replacedRun
+	newAd.SourceID, duplicateOfJ.SourceID = src.ID, src.ID
+
+	failures := svc.ProcessBatch(t.Context(), []ingestion.RawJobInput{newAd, duplicateOfJ})
+
+	if len(failures) != 2 {
+		t.Fatalf("failures = %+v, want both jobs refused once the session ended", failures)
+	}
+	for _, f := range failures {
+		if f.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(f.Error, "no longer running") {
+			t.Errorf("failure %+v, want a 422 saying the upload session is no longer running", f)
+		}
+	}
+	if got := countRows(t, db, &models.JobPost{}); got != 1 {
+		t.Errorf("%d job rows, want 1: the ended session saved something", got)
+	}
+	var meta models.JobMetaData
+	if err := db.Where("job_post_id = ?", stored).First(&meta).Error; err != nil {
+		t.Fatalf("load job: %v", err)
+	}
+	if meta.CrawlerRunID == nil || *meta.CrawlerRunID != replacementRun {
+		t.Errorf("stamp = %v, want %d: the ended session overwrote the replacement's stamp", meta.CrawlerRunID, replacementRun)
+	}
+}
