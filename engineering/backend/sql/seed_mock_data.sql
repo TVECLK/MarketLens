@@ -14,7 +14,9 @@ INSERT INTO public.ai_version (id, version, created_at, updated_at) VALUES (1, '
 -- Data for Name: crawler_runs; Type: TABLE DATA; Schema: public; Owner: app_user
 --
 
-INSERT INTO public.crawler_runs (id, started_at, finished_at, status, created_at, updated_at) VALUES (1, '2026-09-17 00:54:00.338051+00', '2026-09-17 01:11:01.017441+00', 'COMPLETED', '2026-09-17 00:54:00.345033+00', '2026-09-17 01:11:01.017497+00');
+INSERT INTO public.crawler_runs (id, started_at, finished_at, status, kind, source_id, created_by, last_activity_at, created_at, updated_at) VALUES (1, '2026-09-17 00:54:00.338051+00', '2026-09-17 01:11:01.017441+00', 'COMPLETED', 'CRAWLER', NULL, 'crawler', NULL, '2026-09-17 00:54:00.345033+00', '2026-09-17 01:11:01.017497+00');
+INSERT INTO public.crawler_runs (id, started_at, finished_at, status, kind, source_id, created_by, last_activity_at, created_at, updated_at) VALUES (2, '2026-09-18 05:30:00.000000+00', '2026-09-18 06:05:12.000000+00', 'COMPLETED', 'MANUAL_UPLOAD', 6, 'sample-uploader', '2026-09-18 06:05:12.000000+00', '2026-09-18 05:30:00.000000+00', '2026-09-18 06:05:12.000000+00');
+INSERT INTO public.crawler_runs (id, started_at, finished_at, status, kind, source_id, created_by, last_activity_at, created_at, updated_at) VALUES (3, '2026-09-19 04:45:00.000000+00', '2026-09-19 05:20:40.000000+00', 'COMPLETED', 'MANUAL_UPLOAD', 8, 'sample-uploader', '2026-09-19 05:20:40.000000+00', '2026-09-19 04:45:00.000000+00', '2026-09-19 05:20:40.000000+00');
 
 
 --
@@ -463,7 +465,7 @@ SELECT pg_catalog.setval('public.ai_version_id_seq', 1, true);
 -- Name: crawler_runs_id_seq; Type: SEQUENCE SET; Schema: public; Owner: app_user
 --
 
-SELECT pg_catalog.setval('public.crawler_runs_id_seq', 1, true);
+SELECT pg_catalog.setval('public.crawler_runs_id_seq', 3, true);
 
 --
 -- TOC entry 3821 (class 0 OID 0)
