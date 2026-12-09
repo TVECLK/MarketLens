@@ -555,8 +555,8 @@ func ensureRunningSession(ctx context.Context, svcs *service.Services, crawlerRu
 		return err
 	}
 	if status != runStatusRunning {
-		return userErrorf("upload session %d has ended (status %s), for example because another crawler run started - "+
-			"call start_newspaper_upload to start a new one and upload the images again", crawlerRunID, status)
+		return userErrorf("upload session %d has ended (status %s), for example because another crawler run or upload session started - "+
+			"call start_newspaper_upload to start a new one; batches already saved stay saved", crawlerRunID, status)
 	}
 	return nil
 }
@@ -680,8 +680,8 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 		return out, nil
 	case runStatusRunning:
 	default:
-		return out, userErrorf("upload session %d has ended (status %s), for example because another crawler run started, "+
-			"so no earlier vacancies were closed - start a new session and upload the images again", crawlerRunID, status)
+		return out, userErrorf("upload session %d has ended (status %s), for example because another crawler run or upload session started, "+
+			"so no earlier vacancies were closed - start a new session; batches already saved stay saved", crawlerRunID, status)
 	}
 
 	// Reconcile runs under the work context, so a database lock cannot keep it
@@ -850,8 +850,9 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"This tool does not read images itself - before calling it, read the uploaded newspaper image yourself and " +
 			"extract each job's employer, role, location, and description.\n\n" +
 			"Workflow: an image usually has more than 10 ads, so work through it in batches of at most 10: (1) extract the " +
-			"next batch of jobs, (2) show the batch and the session's source in the chat as a readable list or table, " +
-			"(3) call this tool with the session's crawler_run_id, one batch per call, then repeat for the next batch until " +
+			"next batch of jobs, (2) ALWAYS write the batch and the session's source in your reply as a numbered table " +
+			"(employer, role, location, description) before you call this tool, so the user can read it before approving, " +
+			"(3) call this tool with the session's crawler_run_id and source, one batch per call, then repeat for the next batch until " +
 			"every ad on the image has been submitted. Set more_jobs_from_this_image=true on every batch except the last one " +
 			"of the image, so the user is only asked Continue or Finish once per image. It shows the user a Yes / No / Edit form and saves only on Yes. At most " +
 			"10 jobs are processed per call: extra jobs are dropped and the result has a 'warning' and 'ignored_count' - " +
@@ -1010,7 +1011,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "finish_newspaper_upload",
-		Description: "Finish a newspaper upload session: closes the earlier open vacancies of the source that no image of " +
+		Description: "Finish a newspaper upload session: closes the earlier open vacancies of the source that no batch of " +
 			"the session contained, and ends the session. Normally the user chooses Finish in the form shown by " +
 			"submit_newspaper_vacancies and this is done for them. Call this tool only when the user asks to finish in the chat " +
 			"(for example the client cannot show forms, or a submit result says to). Pass the session's crawler_run_id and the " +
