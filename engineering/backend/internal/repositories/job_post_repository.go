@@ -88,7 +88,24 @@ func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 		// Deleted sources are excluded by GORM's soft-delete filter. A disabled
 		// source is rejected here too, so a source disabled mid-batch, or a
 		// caller that skips ingestion's checkSource, can't save jobs for it.
-		if job.MetaData.Source != nil && job.MetaData.Source.Name != "" {
+		//
+		// A job that already carries its source id (newspaper uploads) is checked
+		// by that id and keeps it: its name may have been reassigned to another
+		// source since the session was validated.
+		if job.MetaData.SourceID != nil {
+			var source models.Source
+			err := tx.First(&source, *job.MetaData.SourceID).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: source %d not registered",
+					ErrPermanentSaveFailure, *job.MetaData.SourceID)
+			} else if err != nil {
+				return wrapSaveErr(err, "source lookup failed")
+			}
+			if !source.IsActive {
+				return fmt.Errorf("%w: source %d is disabled",
+					ErrPermanentSaveFailure, source.ID)
+			}
+		} else if job.MetaData.Source != nil && job.MetaData.Source.Name != "" {
 			var source models.Source
 			err := tx.Where("name = ?", job.MetaData.Source.Name).
 				First(&source).Error

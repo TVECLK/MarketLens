@@ -603,3 +603,33 @@ func TestBusyMessage(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildRawJobs(t *testing.T) {
+	src := models.Source{ID: 7, Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}
+	jobs := []newspaperJob{
+		{Employer: "Acme", JobRole: "Driver", Location: "Colombo", Description: "first"},
+		{Employer: "Beta", JobRole: "Clerk", Location: "Kandy", Description: "second"},
+	}
+
+	raw, byID := buildRawJobs(42, 1234, src, jobs)
+
+	if len(raw) != 2 || len(byID) != 2 {
+		t.Fatalf("got %d raw jobs and %d labels, want 2 each", len(raw), len(byID))
+	}
+	for i, r := range raw {
+		if r.SourceID != 7 || r.Source != "Daily News" || r.CrawlerRunID != 42 {
+			t.Errorf("job %d = %+v, want the validated source's id 7 and name, and run 42", i, r)
+		}
+		if byID[r.JobID] != jobs[i] {
+			t.Errorf("job %d: label %q maps to %+v, want %+v", i, r.JobID, byID[r.JobID], jobs[i])
+		}
+	}
+	if raw[0].JobID == raw[1].JobID {
+		t.Error("two jobs share an id")
+	}
+	// Another submission of the same session must not reuse the ids.
+	again, _ := buildRawJobs(42, 5678, src, jobs)
+	if again[0].JobID == raw[0].JobID {
+		t.Error("two submissions of one session produced the same job id")
+	}
+}

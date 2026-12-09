@@ -865,6 +865,31 @@ func chooseStartSource(ctx context.Context, session *mcp.ServerSession, canAsk b
 	}, true, nil
 }
 
+// buildRawJobs turns one batch into ingestion input. Every job carries the
+// validated source's id as well as its name, so the job is saved under that
+// source even if the name is reassigned meanwhile. Several images share one
+// run, so job ids carry a per-submission part; they only label jobs in failure
+// reports and are not stored.
+func buildRawJobs(runID uint, batch int64, source models.Source, jobs []newspaperJob) ([]ingestion.RawJobInput, map[string]newspaperJob) {
+	rawJobs := make([]ingestion.RawJobInput, len(jobs))
+	jobsByID := make(map[string]newspaperJob, len(jobs))
+	for i, j := range jobs {
+		id := fmt.Sprintf("manual-%d-%d-%d", runID, batch, i)
+		rawJobs[i] = ingestion.RawJobInput{
+			JobID:        id,
+			Employer:     j.Employer,
+			JobRole:      j.JobRole,
+			Location:     j.Location,
+			Description:  j.Description,
+			CrawlerRunID: runID,
+			Source:       source.Name,
+			SourceID:     source.ID,
+		}
+		jobsByID[id] = j
+	}
+	return rawJobs, jobsByID
+}
+
 // registerManualUploadTools registers the newspaper upload tools. shutdown is
 // cancelled when the process starts shutting down; a submission in progress
 // then stops retrying, and all ingestion is cut off drainWorkBudget after
@@ -1029,24 +1054,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		}
 
 		runID := in.CrawlerRunID
-		// Several images share one run, so ids carry a per-submission part. They
-		// only label jobs in failure reports; they are not stored.
-		batch := time.Now().UnixNano()
-		rawJobs := make([]ingestion.RawJobInput, len(jobs))
-		jobsByID := make(map[string]newspaperJob, len(jobs))
-		for i, j := range jobs {
-			id := fmt.Sprintf("manual-%d-%d-%d", runID, batch, i)
-			rawJobs[i] = ingestion.RawJobInput{
-				JobID:        id,
-				Employer:     j.Employer,
-				JobRole:      j.JobRole,
-				Location:     j.Location,
-				Description:  j.Description,
-				CrawlerRunID: runID,
-				Source:       source.Name,
-			}
-			jobsByID[id] = j
-		}
+		rawJobs, jobsByID := buildRawJobs(runID, time.Now().UnixNano(), source, jobs)
 
 		// Ingestion is cut off at one fixed point after shutdown begins, so the
 		// rest of the grace period is left to answer. A submission that got here
