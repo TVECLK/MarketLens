@@ -60,7 +60,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	mcpServer := mcpserver.New(ctx, services, ingestionSvc)
+	mcpServer := mcpserver.New(ctx, services, ingestionSvc, mcpserver.WithSessionIdleWindow(cfg.MCP.SessionIdleWindow))
 
 	meta := mcpserver.Metadata{
 		ResourceID:    cfg.MCP.ResourceID,

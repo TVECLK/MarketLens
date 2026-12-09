@@ -34,15 +34,6 @@ CREATE TABLE IF NOT EXISTS education_level (
     deleted_at  TIMESTAMPTZ
 );
 
-CREATE TABLE IF NOT EXISTS crawler_runs (
-    id          BIGSERIAL PRIMARY KEY,
-    started_at  TIMESTAMPTZ,
-    finished_at TIMESTAMPTZ,
-    status      VARCHAR(50) NOT NULL,
-    created_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-    updated_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-);
-
 CREATE TABLE IF NOT EXISTS geo_data (
     id          BIGSERIAL PRIMARY KEY,
     longitude   DECIMAL(9,6) NOT NULL,
@@ -71,6 +62,29 @@ CREATE TABLE IF NOT EXISTS source (
     updated_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     deleted_at  TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS crawler_runs (
+    id               BIGSERIAL PRIMARY KEY,
+    started_at       TIMESTAMPTZ,
+    finished_at      TIMESTAMPTZ,
+    status           VARCHAR(50) NOT NULL,
+    -- CRAWLER for web crawler runs, MANUAL_UPLOAD for newspaper upload sessions.
+    kind             VARCHAR(20) NOT NULL DEFAULT 'CRAWLER',
+    -- Set for MANUAL_UPLOAD only: the source the session uploads for.
+    source_id        INT REFERENCES source(id),
+    -- Token subject of the uploader; 'crawler' for web crawler runs.
+    created_by       VARCHAR(255) NOT NULL DEFAULT 'crawler',
+    -- Last time an upload session saved a batch; an idle session expires.
+    last_activity_at TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_manual_upload_has_source CHECK (kind <> 'MANUAL_UPLOAD' OR source_id IS NOT NULL)
+);
+
+-- The database guarantees one running upload session per newspaper source.
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_running_manual_session_per_source
+    ON crawler_runs (source_id)
+    WHERE status = 'RUNNING' AND kind = 'MANUAL_UPLOAD';
 
 CREATE TABLE IF NOT EXISTS experience (
     id          SERIAL PRIMARY KEY,

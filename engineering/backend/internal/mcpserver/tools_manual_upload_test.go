@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"marketlens-go-backend/internal/ingestion"
+	"marketlens-go-backend/internal/repositories"
+	"marketlens-go-backend/internal/service"
 )
 
 func TestHasScope(t *testing.T) {
@@ -97,6 +101,7 @@ func TestConfirmationMessage(t *testing.T) {
 		name       string
 		source     string
 		jobs       []newspaperJob
+		ignored    int
 		want       []string
 		wantAbsent []string
 	}{
@@ -122,10 +127,23 @@ func TestConfirmationMessage(t *testing.T) {
 			jobs:   []newspaperJob{{Employer: "A", JobRole: "Clerk", Location: "Kandy", Description: "  \n padded text \n "}},
 			want:   []string{"\n   padded text\n"},
 		},
+		{
+			name:       "no warning when nothing was dropped",
+			source:     "Daily News",
+			jobs:       []newspaperJob{{Employer: "A", JobRole: "Clerk", Location: "Kandy", Description: "d"}},
+			wantAbsent: []string{"Warning"},
+		},
+		{
+			name:    "warning when jobs were dropped",
+			source:  "Daily News",
+			jobs:    []newspaperJob{{Employer: "A", JobRole: "Clerk", Location: "Kandy", Description: "d"}},
+			ignored: 5,
+			want:    []string{"Warning: 6 vacancies were sent but only the first 10 are processed", "remaining 5 were not included", `Save these 1 vacancies from "Daily News"?`},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := confirmationMessage(tt.source, tt.jobs)
+			got := confirmationMessage(tt.source, tt.jobs, tt.ignored)
 			for _, w := range tt.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("message does not contain %q:\n%s", w, got)
@@ -227,7 +245,7 @@ func TestConfirmSubmission_Dismissal(t *testing.T) {
 			server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
 			mcp.AddTool(server, &mcp.Tool{Name: "confirm_probe"},
 				func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
-					choice, edits, err := confirmSubmission(ctx, req.Session, "Daily News", jobs)
+					choice, edits, err := confirmSubmission(ctx, req.Session, "Daily News", jobs, 0)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -316,7 +334,7 @@ func TestConfirmUnlessShuttingDown(t *testing.T) {
 			server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
 			mcp.AddTool(server, &mcp.Tool{Name: "confirm_probe"},
 				func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
-					choice, _, shuttingDown, err := confirmUnlessShuttingDown(ctx, shutdown, req.Session, "Daily News", jobs)
+					choice, _, shuttingDown, err := confirmUnlessShuttingDown(ctx, shutdown, req.Session, "Daily News", jobs, 0)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -605,31 +623,28 @@ func TestProcessWithRetry(t *testing.T) {
 	}
 }
 
-func TestUploadEnded(t *testing.T) {
+func TestUploadInterrupted(t *testing.T) {
 	tests := []struct {
-		name            string
-		retryGaveUp     bool
-		workCtxEnded    bool
-		failures        int
-		wantInterrupted bool
-		wantReconcile   bool
+		name         string
+		retryGaveUp  bool
+		workCtxEnded bool
+		failures     int
+		want         bool
 	}{
-		{"finished cleanly", false, false, 0, false, true},
-		{"some jobs rejected, nothing cut short: a normal partial failure", false, false, 2, false, true},
-		{"retries were given up", true, false, 1, true, false},
-		{"work context ended while jobs were still failing", false, true, 3, true, false},
-		{"retries given up and the work context ended", true, true, 1, true, false},
-		// The reviewer's case: the last save committed just before the budget
-		// ran out. Nothing is left unprocessed, so this is not an interruption;
-		// only reconciling is skipped.
-		{"every job saved, then the work context ended", false, true, 0, false, false},
+		{"finished cleanly", false, false, 0, false},
+		{"some jobs rejected, nothing cut short: a normal partial failure", false, false, 2, false},
+		{"retries were given up", true, false, 1, true},
+		{"work context ended while jobs were still failing", false, true, 3, true},
+		{"retries given up and the work context ended", true, true, 1, true},
+		// The last save committed just before the budget ran out. Nothing is
+		// left unprocessed, so this is not an interruption.
+		{"every job saved, then the work context ended", false, true, 0, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			interrupted, reconcile := uploadEnded(tt.retryGaveUp, tt.workCtxEnded, tt.failures)
-			if interrupted != tt.wantInterrupted || reconcile != tt.wantReconcile {
-				t.Errorf("uploadEnded(retryGaveUp=%v, workCtxEnded=%v, failures=%d) = interrupted %v, reconcile %v; want %v, %v",
-					tt.retryGaveUp, tt.workCtxEnded, tt.failures, interrupted, reconcile, tt.wantInterrupted, tt.wantReconcile)
+			if got := uploadInterrupted(tt.retryGaveUp, tt.workCtxEnded, tt.failures); got != tt.want {
+				t.Errorf("uploadInterrupted(retryGaveUp=%v, workCtxEnded=%v, failures=%d) = %v, want %v",
+					tt.retryGaveUp, tt.workCtxEnded, tt.failures, got, tt.want)
 			}
 		})
 	}
@@ -643,14 +658,14 @@ func TestReconcileFailedNote(t *testing.T) {
 		wantAbsent   []string // text the note must not contain
 	}{
 		{
-			name:       "database error: no advice to resubmit",
-			want:       []string{"vacancies were saved", "closing stale vacancies failed"},
-			wantAbsent: []string{"ran out of time", "submit the same list again"},
+			name:       "database error: still advises finishing again",
+			want:       []string{"vacancies were saved", "closing stale vacancies failed", "call finish_newspaper_upload again"},
+			wantAbsent: []string{"ran out of time"},
 		},
 		{
-			name:         "budget ran out: resubmitting finishes the job",
+			name:         "budget ran out: finishing again completes the job",
 			workCtxEnded: true,
-			want:         []string{"vacancies were saved", "closing stale vacancies failed", "ran out of time", "submit the same list again"},
+			want:         []string{"vacancies were saved", "closing stale vacancies failed", "ran out of time", "call finish_newspaper_upload again"},
 		},
 	}
 	for _, tt := range tests {
@@ -665,29 +680,6 @@ func TestReconcileFailedNote(t *testing.T) {
 				if strings.Contains(note, w) {
 					t.Errorf("note %q contains %q", note, w)
 				}
-			}
-		})
-	}
-}
-
-func TestFinalRunStatus(t *testing.T) {
-	tests := []struct {
-		name        string
-		interrupted bool
-		savedCount  int
-		want        string
-	}{
-		{"every job saved", false, 3, "COMPLETED"},
-		{"every job matched an existing duplicate", false, 3, "COMPLETED"},
-		{"some jobs failed, some succeeded", false, 1, "COMPLETED"},
-		{"every job failed", false, 0, "FAILED"},
-		{"interrupted with some jobs saved", true, 2, "FAILED"},
-		{"interrupted with nothing saved", true, 0, "FAILED"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := finalRunStatus(tt.interrupted, tt.savedCount); got != tt.want {
-				t.Errorf("finalRunStatus(interrupted=%v, saved=%d) = %q, want %q", tt.interrupted, tt.savedCount, got, tt.want)
 			}
 		})
 	}
@@ -786,12 +778,12 @@ func TestNewSubmitOutput(t *testing.T) {
 			wantErrPrefixes: []string{"rejected:"},
 		},
 		{
-			name:            "interrupted upload tells the client to resubmit everything",
+			name:            "interrupted upload tells the client to resubmit this batch",
 			failures:        oneFailure,
 			interrupted:     true,
 			wantSaved:       2,
 			wantFailedCount: 1,
-			wantMessage:     []string{"stopped before it finished", "Submit the full list", "Do not submit only the failed jobs"},
+			wantMessage:     []string{"stopped before it finished", "Submit this batch's jobs again", "submitting only the failed jobs is also fine"},
 			wantNotInMsg:    []string{"were not processed"},
 			wantFailedRoles: []string{"Clerk"},
 			wantErrPrefixes: []string{"rejected:"},
@@ -888,5 +880,301 @@ func TestNewSubmitOutput(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLimitJobs(t *testing.T) {
+	build := func(n int) []newspaperJob {
+		jobs := make([]newspaperJob, n)
+		for i := range jobs {
+			jobs[i] = newspaperJob{JobRole: fmt.Sprintf("role-%d", i)}
+		}
+		return jobs
+	}
+	tests := []struct {
+		name        string
+		n           int
+		wantKept    int
+		wantIgnored int
+	}{
+		{"fewer than the limit", 5, 5, 0},
+		{"exactly the limit", 10, 10, 0},
+		{"one over", 11, 10, 1},
+		{"25 ads", 25, 10, 15},
+		{"a hundred ads", 100, 10, 90},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kept, ignored := limitJobs(build(tt.n))
+			if len(kept) != tt.wantKept || ignored != tt.wantIgnored {
+				t.Fatalf("limitJobs(%d) = %d kept, %d ignored; want %d, %d", tt.n, len(kept), ignored, tt.wantKept, tt.wantIgnored)
+			}
+			for i, j := range kept {
+				if want := fmt.Sprintf("role-%d", i); j.JobRole != want {
+					t.Errorf("kept[%d] = %q, want %q: the order sent must be kept", i, j.JobRole, want)
+				}
+			}
+		})
+	}
+}
+
+func TestIgnoredWarning(t *testing.T) {
+	got := ignoredWarning(15, 5)
+	for _, w := range []string{"15 vacancies were sent", "only the first 10 are processed", "remaining 5 were not included", "next call"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("warning %q does not contain %q", got, w)
+		}
+	}
+}
+
+func TestToolErrorUnlessUser(t *testing.T) {
+	user := userErrorf("session %d has ended", 7)
+	if got := toolErrorUnlessUser("submit", user); got.Error() != "session 7 has ended" {
+		t.Errorf("user-facing error changed: %q", got)
+	}
+	internal := errors.New(`ERROR: relation "meta_data" does not exist`)
+	got := toolErrorUnlessUser("submit", internal)
+	if strings.Contains(got.Error(), "meta_data") {
+		t.Errorf("internal error leaked: %q", got)
+	}
+}
+
+// probeForm runs fn as a tool on an in-memory server whose client answers the
+// one elicitation with result, and returns what fn reported.
+func probeForm(t *testing.T, result *mcp.ElicitResult, fn func(ctx context.Context, session *mcp.ServerSession) (string, error)) string {
+	t.Helper()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "probe"},
+		func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+			v, err := fn(ctx, req.Session)
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, map[string]any{"v": v}, nil
+		})
+	session := connectInMemory(t, server, scriptedForms(result))
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "probe"})
+	if err != nil {
+		t.Fatalf("call tool: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("probe returned an error result: %v", res.Content)
+	}
+	return stringField(t, res, "v")
+}
+
+func TestAskYesNo(t *testing.T) {
+	tests := []struct {
+		name   string
+		result *mcp.ElicitResult
+		want   bool
+	}{
+		{"yes", accept(map[string]any{"decision": "Yes"}), true},
+		{"no", accept(map[string]any{"decision": "No"}), false},
+		{"declined", &mcp.ElicitResult{Action: "decline"}, false},
+		{"cancelled", &mcp.ElicitResult{Action: "cancel"}, false},
+		{"accepted without a choice", accept(map[string]any{}), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := probeForm(t, tt.result, func(ctx context.Context, s *mcp.ServerSession) (string, error) {
+				ok, err := askYesNo(ctx, s, startUploadQuestion, "Ready to proceed?")
+				return fmt.Sprint(ok), err
+			})
+			if got != fmt.Sprint(tt.want) {
+				t.Errorf("askYesNo = %s, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAskContinueOrFinish(t *testing.T) {
+	tests := []struct {
+		name   string
+		result *mcp.ElicitResult
+		want   string
+	}{
+		{"continue", accept(map[string]any{"decision": "Continue"}), nextStepContinue},
+		{"finish", accept(map[string]any{"decision": "Finish"}), nextStepFinished},
+		{"dismissed never finishes", &mcp.ElicitResult{Action: "cancel"}, nextStepAskUser},
+		{"declined never finishes", &mcp.ElicitResult{Action: "decline"}, nextStepAskUser},
+		{"unknown value never finishes", accept(map[string]any{"decision": "Maybe"}), nextStepAskUser},
+		{"accepted without a choice", accept(map[string]any{}), nextStepAskUser},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := probeForm(t, tt.result, func(ctx context.Context, s *mcp.ServerSession) (string, error) {
+				return askContinueOrFinish(ctx, s, 3), nil
+			})
+			if got != tt.want {
+				t.Errorf("askContinueOrFinish = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestBatchSizeMatchesText keeps the batch size written in the instructions
+// and tool text in step with maxJobsPerSubmit, since the model reads the text
+// and the server enforces the constant.
+func TestBatchSizeMatchesText(t *testing.T) {
+	n := fmt.Sprint(maxJobsPerSubmit)
+	for name, text := range map[string]string{
+		"instructions":       newspaperInstructions,
+		"start question":     startUploadQuestion,
+		"over-limit warning": ignoredWarning(maxJobsPerSubmit+1, 1),
+	} {
+		if !strings.Contains(text, n) {
+			t.Errorf("%s does not mention the batch size %s", name, n)
+		}
+	}
+	if strings.Contains(newspaperInstructions, "20 vacancies") || strings.Contains(newspaperInstructions, "first 20") {
+		t.Error("instructions still mention the old limit of 20")
+	}
+}
+
+func TestNextStepAfterSave(t *testing.T) {
+	// A nil request is a client that cannot show forms.
+	if got := nextStepAfterSave(context.Background(), nil, true, 10); got != nextStepContinue {
+		t.Errorf("more jobs from the image: next step = %q, want %q, with no form shown", got, nextStepContinue)
+	}
+	if got := nextStepAfterSave(context.Background(), nil, false, 10); got != nextStepAskUser {
+		t.Errorf("last batch on a client without forms: next step = %q, want %q", got, nextStepAskUser)
+	}
+}
+
+// TestMoreJobsFlagSkipsForm checks the flag through a real tool call: with
+// more_jobs_from_this_image the client is never asked Continue or Finish, and
+// without it the form is shown.
+func TestMoreJobsFlagSkipsForm(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		more      bool
+		wantAsked int
+		wantStep  string
+	}{
+		{"more jobs from the image: no form", true, 0, nextStepContinue},
+		{"last batch of the image: form shown", false, 1, nextStepFinished},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			asked := 0
+			server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
+			mcp.AddTool(server, &mcp.Tool{Name: "probe"},
+				func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+					return nil, map[string]any{"v": nextStepAfterSave(ctx, req, tt.more, 10)}, nil
+				})
+			session := connectInMemory(t, server, &mcp.ClientOptions{
+				ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+					asked++
+					return accept(map[string]any{"decision": "Finish"}), nil
+				},
+			})
+			res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "probe"})
+			if err != nil || res.IsError {
+				t.Fatalf("call tool: %v %v", err, res)
+			}
+			if got := stringField(t, res, "v"); got != tt.wantStep {
+				t.Errorf("next step = %q, want %q", got, tt.wantStep)
+			}
+			if asked != tt.wantAsked {
+				t.Errorf("client was asked %d time(s), want %d", asked, tt.wantAsked)
+			}
+		})
+	}
+}
+
+// TestFallbackHintReachesTheModel checks that every place that falls back from
+// a form tells the model to try a tappable choice box before the chat.
+func TestFallbackHintReachesTheModel(t *testing.T) {
+	for _, w := range []string{"tappable", "AskUserQuestion", "in the chat"} {
+		if !strings.Contains(askFallbackHint, w) {
+			t.Errorf("askFallbackHint does not mention %q", w)
+		}
+	}
+	if !strings.Contains(newspaperInstructions, "tappable multiple-choice question tool") {
+		t.Error("instructions do not tell the model to try a tappable choice box first")
+	}
+
+	server := New(context.Background(), service.NewServices(repositories.NewStore(nil)), nil)
+	session := connectInMemory(t, server, nil)
+	tools, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	for _, tool := range tools.Tools {
+		switch tool.Name {
+		case "start_newspaper_upload", "submit_newspaper_vacancies":
+			if !strings.Contains(tool.Description, "tappable") {
+				t.Errorf("%s description does not mention the tappable fallback", tool.Name)
+			}
+		}
+	}
+}
+
+func TestShowBatchReminder(t *testing.T) {
+	for _, w := range []string{"Before every call to submit_newspaper_vacancies", "numbered table", "before they approve"} {
+		if !strings.Contains(showBatchReminder, w) {
+			t.Errorf("reminder does not mention %q", w)
+		}
+	}
+}
+
+func TestInstructionsRequireBatchTable(t *testing.T) {
+	for _, w := range []string{"ALWAYS show the batch", "before you call submit_newspaper_vacancies", "Never call submit_newspaper_vacancies without having shown that batch's table first"} {
+		if !strings.Contains(newspaperInstructions, w) {
+			t.Errorf("instructions do not contain %q", w)
+		}
+	}
+	if strings.Contains(newspaperInstructions, "do not try to write out") {
+		t.Error("instructions still discourage writing the ads out")
+	}
+}
+
+func TestJobsStillToSubmit(t *testing.T) {
+	tests := []struct {
+		name    string
+		more    bool
+		ignored int
+		want    bool
+	}{
+		{"nothing left", false, 0, false},
+		{"the model said more jobs remain", true, 0, true},
+		{"jobs were dropped by the batch limit", false, 1, true},
+		{"jobs dropped and the model said more remain", true, 5, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobsStillToSubmit(tt.more, tt.ignored); got != tt.want {
+				t.Errorf("jobsStillToSubmit(%v, %d) = %v, want %v", tt.more, tt.ignored, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDroppedJobsNeverOfferFinish checks the whole decision: when the batch
+// limit dropped jobs, the user is not asked Continue or Finish even though the
+// model did not set more_jobs_from_this_image.
+func TestDroppedJobsNeverOfferFinish(t *testing.T) {
+	asked := 0
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "probe"},
+		func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
+			ignored := 1 // eleven jobs sent, ten processed
+			return nil, map[string]any{"v": nextStepAfterSave(ctx, req, jobsStillToSubmit(false, ignored), 10)}, nil
+		})
+	session := connectInMemory(t, server, &mcp.ClientOptions{
+		ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			asked++
+			return accept(map[string]any{"decision": "Finish"}), nil
+		},
+	})
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "probe"})
+	if err != nil || res.IsError {
+		t.Fatalf("call tool: %v %v", err, res)
+	}
+	if got := stringField(t, res, "v"); got != nextStepContinue {
+		t.Errorf("next step = %q, want %q", got, nextStepContinue)
+	}
+	if asked != 0 {
+		t.Errorf("the user was asked Continue or Finish %d time(s), want 0", asked)
 	}
 }

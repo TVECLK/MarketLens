@@ -71,17 +71,37 @@ const labourMarketInstructions = `Labour market data tools - how they fit togeth
 - get_all_skills_by_occupation and get_top_hiring_employers_by_occupation are occupation-only. get_vacancy_trend is national and not scoped to a level.
 - Paginated tools return 'total'; the next page starts at offset + limit, and you stop when offset >= total. Omit limit to use the default.`
 
-const newspaperInstructions = `Newspaper vacancy upload workflow. When the user uploads a newspaper image:
-1. Read the image yourself and extract every job ad: employer, job role, location, description.
-2. Call select_manual_source so the user chooses which newspaper the image came from. The user may only choose a source it offers. If it returns status choose_in_chat, list those names and ask the user to pick one. If it returns status cancelled (the user closed the select box without choosing), stop and relay its message. If the user says none match, or there are no sources, tell them: "If there is no matching source, you should add a source from the dashboard and then try again." Do not continue without a selected source. If either upload tool fails with a missing-scope error, the user is not allowed to upload newspaper vacancies: stop and tell them they do not have permission.
-3. Show the extracted jobs in the chat as a numbered table (employer, role, location, description) together with the chosen source.
-4. Call submit_newspaper_vacancies. It shows the user a Yes / No / Edit form and saves only on Yes.
+const newspaperInstructions = `Newspaper vacancy upload workflow. All vacancies of a newspaper are uploaded in ONE session. An image can hold around 100 ads, so its ads are extracted and submitted in batches of at most 10 vacancies per submit call. When the user wants to upload newspaper images:
+1. Call start_newspaper_upload first. It asks the user whether they are ready (Yes / No form), then lets the user pick which newspaper (source) the images came from, then starts the session. The user may only choose a source it offers; never invent one. Results by status: cancelled (the user chose No, or closed the source box): stop, nothing was created. started: it returns crawler_run_id (the session id) and source; pass both to every submit_newspaper_vacancies call and to finish_newspaper_upload, and use the same source for the whole session. resumed: the user already had a session for this source and it continues; batches saved in it earlier are kept, and if you are unsure which batches were already submitted, submit them again (duplicates are recognised, so nothing is saved twice). Only the user who started a session can submit to or finish it. choose_source: the client cannot show the source box; ask the user to pick one of the returned names (see step 5), then call start_newspaper_upload again with source set, and with user_confirmed=true again if the Yes / No question was also asked in the chat. source_busy: another user has an upload session for this source in progress; tell the user, do not retry, and suggest asking the other person to finish it or trying again later (a session that stays idle is replaced). no_sources: tell the user: "If there is no matching source, you should add a source from the dashboard and then try again." If the tool says the client cannot show the Yes / No form, ask the user the question and call it again with user_confirmed=true only after their explicit yes. If any upload tool fails with a missing-scope error, the user is not allowed to upload newspaper vacancies: stop and tell them they do not have permission.
+2. For each image: read it yourself and work through its ads in batches of at most 10, taking the next 10 ads each time. For each ad extract: employer, job role, location, description. Keep count of how many ads you saw on the image and how many you have submitted, and do not finish the session until every ad has been submitted.
+3. ALWAYS show the batch you are about to submit in the chat, as a numbered table (employer, role, location, description) together with the chosen source. Write the table in your reply before you call submit_newspaper_vacancies, for every batch, so the user can read it before approving. Never call submit_newspaper_vacancies without having shown that batch's table first.
+4. Call submit_newspaper_vacancies with crawler_run_id, source and the batch of jobs (at most 10 per call, one batch per call). Set more_jobs_from_this_image=true on every batch except the last batch of the current image, so the user is asked Continue or Finish only once per image; the result then has next_step continue and you submit the next batch straight away without asking. It shows the user a Yes / No / Edit form and saves only on Yes.
    - status cancelled (user chose No): stop. Nothing was saved.
    - status edits_requested (user chose Edit): apply the returned edits to the jobs (if none were given, or they are unclear or don't match any job, ask the user in the chat what they meant instead of guessing), show the updated numbered table in the chat, then call submit_newspaper_vacancies again with the updated jobs so the user confirms again.
    - status server_restarting (the server began shutting down before the user answered): nothing was saved. Tell the user, then call submit_newspaper_vacancies again with the same jobs after a short wait.
-   - On success (the user chose Yes) the result has no status; it has 'submitted' (jobs sent), 'saved_count', 'failed_count' and 'failed'. Tell the user how many were saved (saved_count, which includes jobs that matched an existing duplicate) and list any that failed. Each upload is treated as the source's full current list: earlier open vacancies from the same source that are not in this upload are closed, and 'reconciled_stale_jobs' is how many were closed. If it is above 0, tell the user that many earlier vacancies from the source were closed. If 'reconcile_note' is set, tell the user what it says; the jobs that were saved stay saved. If 'interrupted' is true, the upload was stopped before it finished and no earlier vacancies were closed: tell the user, and call submit_newspaper_vacancies again with the FULL list of jobs (jobs already saved are recognised as duplicates, so nothing is saved twice) - never with only the failed jobs, because closing earlier vacancies would then close the ones already saved.
-5. Only if the tool says the client cannot show a confirmation form: ask the user in the chat, and call it again with user_confirmed=true only after their explicit yes.
-Never save without the user's explicit Yes, and never set user_confirmed on your own.`
+   - On success (the user chose Yes) the result has no status; it has 'submitted' (jobs sent), 'saved_count', 'failed_count', 'failed' and 'next_step'. Tell the user how many were saved (saved_count, which includes jobs that matched an existing duplicate) and list any that failed. If 'warning' is set (more than 10 jobs were sent, 'ignored_count' were dropped), submit the dropped jobs in the next call. Saving never closes earlier vacancies; that happens only when the session is finished.
+   - 'next_step' tells you what to do: continue (the user chose Continue in the form): submit the next batch of the current image (repeat from step 2 with the same crawler_run_id and source), or ask for the next image if every ad of this one has been submitted. finished (the user chose Finish): the session is closed; 'finish.reconciled_stale_jobs' is how many earlier open vacancies of the source were closed because no batch of the session contained them, so if it is above 0 tell the user that many were closed; if 'finish.reconcile_note' is set, tell the user what it says. ask_user: the form could not be answered; ask the user whether to submit more or finish (see step 5), and to finish call finish_newspaper_upload with crawler_run_id and source. resubmit_failed: some jobs were not saved; tell the user and call submit_newspaper_vacancies again with those jobs corrected (nothing earlier was closed, so submitting only the failed jobs is fine). If 'interrupted' is true the upload was stopped before it finished: tell the user, and call submit_newspaper_vacancies again with this batch's jobs (jobs already saved are recognised as duplicates, so nothing is saved twice).
+   - If a call fails because the session has ended (for example it was idle too long and another user started a session for the source), tell the user and start a new session with start_newspaper_upload, then submit ALL earlier batches of this upload again, not only the remaining ones: only jobs submitted in the new session stay open when it is finished. Jobs already saved are recognised as duplicates, so nothing is saved twice.
+5. Asking the user when the client cannot show the server's own forms. Some clients cannot show the Yes / No, source, Yes / No / Edit and Continue / Finish forms; the tool then says so (or returns status choose_source, or next_step ask_user). Ask the same question in this order: first with your client's tappable multiple-choice question tool if you have one (for example AskUserQuestion), offering exactly the options the tool names (Yes / No; the source names; Yes / No / Edit; Continue / Finish); only if you have no such tool, or there are more options than it allows, write the options out in the chat and let the user reply. Then continue as if the form had been answered; for the confirmation, call submit_newspaper_vacancies again with user_confirmed=true, and for the start question call start_newspaper_upload again with user_confirmed=true, only after the user's explicit yes.
+Never save without the user's explicit Yes, never finish a session the user did not ask to finish, and never set user_confirmed on your own.`
+
+type options struct {
+	sessionIdleWindow time.Duration
+}
+
+// Option changes a setting of the server built by New.
+type Option func(*options)
+
+// WithSessionIdleWindow sets how long a running newspaper upload session can go
+// without saving a batch before another user may replace it. A zero or negative
+// value keeps the default.
+func WithSessionIdleWindow(d time.Duration) Option {
+	return func(o *options) {
+		if d > 0 {
+			o.sessionIdleWindow = d
+		}
+	}
+}
 
 // verifyFunc verifies a raw bearer token and returns the token info the MCP
 // SDK needs. Errors wrapping auth.ErrJWKSUnavailable become 503; any other
@@ -190,7 +210,12 @@ func bridgeTokenInfo(next http.Handler) http.Handler {
 // submission in progress then stops retrying and is cut off after
 // drainWorkBudget, so it can close its crawler run and answer before
 // shutdownGracePeriod runs out.
-func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService) *mcp.Server {
+func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, opts ...Option) *mcp.Server {
+	cfg := options{sessionIdleWindow: defaultSessionIdleWindow}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "marketlens-mcp",
 		Version: "v1.0.0",
@@ -199,7 +224,7 @@ func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingesti
 	registerLookupTools(server, svcs)
 	registerHierarchyTools(server, svcs)
 	registerAnalysisTools(server, svcs)
-	registerManualUploadTools(server, shutdown, svcs, ingestionSvc)
+	registerManualUploadTools(server, shutdown, svcs, ingestionSvc, cfg.sessionIdleWindow)
 
 	return server
 }

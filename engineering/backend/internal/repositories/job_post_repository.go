@@ -8,7 +8,36 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// lockRunningUploadSession is called inside the transaction of a job write made
+// for a newspaper upload session. It reads the session's run row with a shared
+// lock and refuses the write unless the session is still RUNNING. A batch can
+// outlive its session: ingestion checks the run once per batch, so a batch that
+// is still being processed when its idle session is replaced would otherwise
+// keep stamping jobs with the ended session's id and overwrite the stamps of
+// its replacement. CreateManualUploadSession takes the same row's update lock to
+// replace a session, so a write that holds the shared lock finishes first, and a
+// write that starts after the replacement sees FAILED and is refused. Many
+// writes can share the lock at once. Only the *InSession writes call this, so
+// web crawlers, whose runs are not upload sessions, are never checked or locked.
+func lockRunningUploadSession(tx *gorm.DB, runID uint) error {
+	var run models.CrawlerRun
+	err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+		Where("id = ? AND kind = ?", runID, models.CrawlerRunKindManualUpload).
+		Take(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return wrapSaveErr(err, "upload session lookup failed")
+	}
+	if run.Status != "RUNNING" {
+		return fmt.Errorf("%w: upload session %d is no longer running", ErrPermanentSaveFailure, runID)
+	}
+	return nil
+}
 
 func (r *Store) GetJobsByBucketKeys(ctx context.Context, bucketKeys []string) ([]models.JobPost, error) {
 	var jobs []models.JobPost
@@ -31,7 +60,24 @@ func (r *Store) GetJobsByBucketKeys(ctx context.Context, bucketKeys []string) ([
 // the job itself, then its LSH records keyed off the job's real DB id —
 // in its own transaction, isolated from every other job in the batch.
 func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
+	return r.saveOneJob(ctx, job, lshIndexRecords, false)
+}
+
+// SaveOneJobInSession is SaveOneJob for a newspaper upload session: the job is
+// not saved unless the session its crawler_run_id names is still RUNNING,
+// checked under a lock shared with the session's replacement.
+func (r *Store) SaveOneJobInSession(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
+	return r.saveOneJob(ctx, job, lshIndexRecords, true)
+}
+
+func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex, inSession bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if inSession && job.MetaData.CrawlerRunID != nil {
+			if err := lockRunningUploadSession(tx, *job.MetaData.CrawlerRunID); err != nil {
+				return err
+			}
+		}
+
 		// Employer (FirstOrCreate)
 		if job.Employer != nil && job.Employer.Name != "" {
 			var employer models.Employer
@@ -88,7 +134,24 @@ func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 		// Deleted sources are excluded by GORM's soft-delete filter. A disabled
 		// source is rejected here too, so a source disabled mid-batch, or a
 		// caller that skips ingestion's checkSource, can't save jobs for it.
-		if job.MetaData.Source != nil && job.MetaData.Source.Name != "" {
+		//
+		// A job that already carries its source id (newspaper uploads) is checked
+		// by that id and keeps it: its name may have been reassigned to another
+		// source since the session was validated.
+		if job.MetaData.SourceID != nil {
+			var source models.Source
+			err := tx.First(&source, *job.MetaData.SourceID).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: source %d not registered",
+					ErrPermanentSaveFailure, *job.MetaData.SourceID)
+			} else if err != nil {
+				return wrapSaveErr(err, "source lookup failed")
+			}
+			if !source.IsActive {
+				return fmt.Errorf("%w: source %d is disabled",
+					ErrPermanentSaveFailure, source.ID)
+			}
+		} else if job.MetaData.Source != nil && job.MetaData.Source.Name != "" {
 			var source models.Source
 			err := tx.Where("name = ?", job.MetaData.Source.Name).
 				First(&source).Error
@@ -138,7 +201,23 @@ func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 // UpdateDuplicateJob records that an already-saved job was seen again in
 // crawlerRunID, in its own transaction.
 func (r *Store) UpdateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint) error {
+	return r.updateDuplicateJob(ctx, jobPostID, crawlerRunID, false)
+}
+
+// UpdateDuplicateJobInSession is UpdateDuplicateJob for a newspaper upload
+// session: the write is refused unless the session is still RUNNING, checked
+// under a lock shared with the session's replacement.
+func (r *Store) UpdateDuplicateJobInSession(ctx context.Context, jobPostID uint, sessionRunID uint) error {
+	return r.updateDuplicateJob(ctx, jobPostID, sessionRunID, true)
+}
+
+func (r *Store) updateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint, inSession bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if inSession {
+			if err := lockRunningUploadSession(tx, crawlerRunID); err != nil {
+				return err
+			}
+		}
 		if err := tx.Table("meta_data").
 			Where("job_post_id = ?", jobPostID).
 			Update("crawler_run_id", crawlerRunID).Error; err != nil {
@@ -148,6 +227,14 @@ func (r *Store) UpdateDuplicateJob(ctx context.Context, jobPostID uint, crawlerR
 	})
 }
 
+// ErrNotCrawlerRun means the run is not a web crawler run, so it cannot be used
+// to reconcile crawler sources. A newspaper upload session is reconciled only
+// by FinishUploadSession, for its own source.
+var ErrNotCrawlerRun = errors.New("run is not a crawler run")
+
+// ReconcileStaleVacancies closes the open jobs of the named sources that
+// currentRunID did not see. The run must be a web crawler run (kind CRAWLER):
+// a newspaper upload session returns ErrNotCrawlerRun and closes nothing.
 func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, sources []string) (int64, error) {
 	// Nothing to reconcile without a source; skip the database round trip
 	if len(sources) == 0 {
@@ -155,35 +242,19 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 	}
 
 	var affectedRows int64
-	now := time.Now()
 
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var run models.CrawlerRun
 		if err := tx.First(&run, currentRunID).Error; err != nil {
 			return err
 		}
-
-		// Only active, non-deleted sources are reconciled, whatever their type:
-		// a source disabled or deleted mid-run keeps its open jobs.
-		const staleCond = "(crawler_run_id IS NULL OR crawler_run_id <> ?) AND end_date IS NULL AND source_id IN (SELECT id FROM source WHERE name IN ? AND is_active = ? AND deleted_at IS NULL)"
-		staleArgs := []interface{}{currentRunID, sources, true}
-		stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
-
-		if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {
-			return err
+		if run.Kind != models.CrawlerRunKindCrawler {
+			return ErrNotCrawlerRun
 		}
 
-		result := tx.Model(&models.JobMetaData{}).
-			Where(staleCond, staleArgs...).
-			Updates(map[string]interface{}{
-				"end_date": &now,
-			})
-		if result.Error != nil {
-			return result.Error
-		}
-
-		affectedRows = result.RowsAffected
-		return nil
+		var err error
+		affectedRows, err = closeStaleVacancies(tx, currentRunID, sources)
+		return err
 	})
 
 	if err != nil {
@@ -191,4 +262,50 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 	}
 
 	return affectedRows, nil
+}
+
+// closeStaleVacancies closes the open jobs of the named sources that are not
+// stamped with currentRunID and removes their LSH rows. It runs inside the
+// caller's transaction, so the caller can make it atomic with other changes.
+//
+// Only active, non-deleted sources are reconciled, whatever their type: a
+// source disabled or deleted mid-run keeps its open jobs.
+func closeStaleVacancies(tx *gorm.DB, currentRunID uint, sources []string) (int64, error) {
+	return closeStale(tx, currentRunID,
+		"source_id IN (SELECT id FROM source WHERE name IN ? AND is_active = ? AND deleted_at IS NULL)",
+		sources, true)
+}
+
+// closeStaleVacanciesBySourceID is closeStaleVacancies for one source picked by
+// its id. A name can be reassigned to a different source after a session
+// started, so a manual upload session closes vacancies by the id it stored.
+func closeStaleVacanciesBySourceID(tx *gorm.DB, currentRunID uint, sourceID uint) (int64, error) {
+	return closeStale(tx, currentRunID,
+		"source_id IN (SELECT id FROM source WHERE id = ? AND is_active = ? AND deleted_at IS NULL)",
+		sourceID, true)
+}
+
+// closeStale closes the open jobs that match sourceCond (with sourceArgs) and
+// are not stamped with currentRunID, and removes their LSH rows.
+func closeStale(tx *gorm.DB, currentRunID uint, sourceCond string, sourceArgs ...interface{}) (int64, error) {
+	now := time.Now()
+
+	staleCond := "(crawler_run_id IS NULL OR crawler_run_id <> ?) AND end_date IS NULL AND " + sourceCond
+	staleArgs := append([]interface{}{currentRunID}, sourceArgs...)
+	stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
+
+	if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {
+		return 0, err
+	}
+
+	result := tx.Model(&models.JobMetaData{}).
+		Where(staleCond, staleArgs...).
+		Updates(map[string]interface{}{
+			"end_date": &now,
+		})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+
+	return result.RowsAffected, nil
 }

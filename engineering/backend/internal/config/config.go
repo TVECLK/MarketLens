@@ -27,6 +27,9 @@ type DBConfig struct {
 type MCPConfig struct {
 	ResourceID    string
 	PublicBaseURL string
+	// SessionIdleWindow is how long a running newspaper upload session can go
+	// without saving a batch before another user may replace it.
+	SessionIdleWindow time.Duration
 }
 
 // Validate reports missing or malformed MCP settings. PublicBaseURL is put
@@ -136,8 +139,9 @@ func LoadConfig() *Config {
 			MetadataCacheTTL: time.Duration(envIntOrDefault("INGESTION_METADATA_CACHE_TTL_MINUTES", 30)) * time.Minute,
 		},
 		MCP: MCPConfig{
-			ResourceID:    os.Getenv("MCP_RESOURCE_ID"),
-			PublicBaseURL: os.Getenv("MCP_PUBLIC_BASE_URL"),
+			ResourceID:        os.Getenv("MCP_RESOURCE_ID"),
+			PublicBaseURL:     os.Getenv("MCP_PUBLIC_BASE_URL"),
+			SessionIdleWindow: envMinutesOrDefault("MCP_SESSION_IDLE_MINUTES", 180),
 		},
 		Server: ServerConfig{
 			Port:       envOrDefault("PORT", "8080"),
@@ -166,6 +170,21 @@ func envIntOrDefault(key string, def int) int {
 		return def
 	}
 	return n
+}
+
+const maxDurationMinutes = 2 * 24 * 60
+
+// envMinutesOrDefault reads a number of minutes from an env var and returns it
+// as a duration. An unset, non-numeric, zero, negative or too large value falls
+// back to defMinutes: a value above maxDurationMinutes (2 days) is rejected.
+func envMinutesOrDefault(key string, defMinutes int64) time.Duration {
+	minutes := defMinutes
+	if val := os.Getenv(key); val != "" {
+		if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 && n <= maxDurationMinutes {
+			minutes = n
+		}
+	}
+	return time.Duration(minutes) * time.Minute
 }
 
 // envFloatOrDefault reads a float env var, falling back to def if it's

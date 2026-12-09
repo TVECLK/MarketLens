@@ -447,6 +447,7 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 		name         string
 		sources      []string
 		unknownRun   bool
+		uploadRun    bool // reconcile with a newspaper upload session instead
 		wantAffected int64
 		wantExpired  []string
 		wantErr      error
@@ -507,6 +508,12 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			unknownRun: true,
 			wantErr:    gorm.ErrRecordNotFound,
 		},
+		{
+			name:      "a newspaper upload session is not a crawler run",
+			sources:   []string{"Rooster"},
+			uploadRun: true,
+			wantErr:   repositories.ErrNotCrawlerRun,
+		},
 	}
 
 	for _, tt := range tests {
@@ -549,6 +556,13 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			runID := currentRunID
 			if tt.unknownRun {
 				runID = 9999
+			}
+			if tt.uploadRun {
+				upload := models.CrawlerRun{Status: "RUNNING", Kind: models.CrawlerRunKindManualUpload, SourceID: &manualID, CreatedBy: "uploader"}
+				if err := db.Create(&upload).Error; err != nil {
+					t.Fatalf("failed to create upload session: %v", err)
+				}
+				runID = upload.ID
 			}
 
 			affected, err := store.ReconcileStaleVacancies(context.Background(), runID, tt.sources)
@@ -600,6 +614,67 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 				if lshRows != 1 {
 					t.Errorf("%s: expected its LSH rows to be kept, got %d", label, lshRows)
 				}
+			}
+		})
+	}
+}
+
+// ---------- SaveOneJob with a preset source id ----------
+
+func TestStore_SaveOneJob_SourceID(t *testing.T) {
+	newJob := func(sourceID uint, name string) *models.JobPost {
+		job := &models.JobPost{
+			JobRole:  "Driver",
+			WorkMode: models.WorkModeOnsite,
+			MetaData: models.JobMetaData{SourceID: &sourceID, PostedAt: time.Now()},
+		}
+		if name != "" {
+			job.MetaData.Source = &models.Source{Name: name}
+		}
+		return job
+	}
+
+	t.Run("an active source's id is kept even if its name now belongs to another source", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		original := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		if err := db.Model(&models.Source{}).Where("id = ?", original).Update("name", "Daily News (old)").Error; err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+		newOwner := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+
+		// The name is the stale one; the id is the validated one.
+		job := newJob(original, "Daily News")
+		if err := store.SaveOneJob(context.Background(), job, nil); err != nil {
+			t.Fatalf("SaveOneJob: %v", err)
+		}
+		meta := loadMeta(t, db, job.ID)
+		if meta.SourceID == nil || *meta.SourceID != original {
+			t.Errorf("saved under source %v, want %d (not %d, which holds the name now)", meta.SourceID, original, newOwner)
+		}
+	})
+
+	for name, change := range map[string]func(db *gorm.DB, id uint) error{
+		"a disabled source": func(db *gorm.DB, id uint) error {
+			return db.Model(&models.Source{}).Where("id = ?", id).Update("is_active", false).Error
+		},
+		"a deleted source": func(db *gorm.DB, id uint) error { return db.Delete(&models.Source{}, id).Error },
+		"an unknown id":    func(db *gorm.DB, id uint) error { return db.Exec("DELETE FROM source WHERE id = ?", id).Error },
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			db := testutil.SetupTestDB(t)
+			store := repositories.NewStore(db)
+			id := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+			if err := change(db, id); err != nil {
+				t.Fatalf("change source: %v", err)
+			}
+
+			err := store.SaveOneJob(context.Background(), newJob(id, ""), nil)
+			if !errors.Is(err, repositories.ErrPermanentSaveFailure) {
+				t.Fatalf("err = %v, want a permanent save failure", err)
+			}
+			if got := countRows(t, db, &models.JobPost{}, "1 = 1"); got != 0 {
+				t.Errorf("%d job(s) saved, want 0", got)
 			}
 		})
 	}

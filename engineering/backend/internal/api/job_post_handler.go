@@ -1,7 +1,9 @@
 package api
 
 import (
+	"errors"
 	"marketlens-go-backend/internal/ingestion"
+	"marketlens-go-backend/internal/repositories"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -86,6 +88,10 @@ func (h *Handler) ReconcileStaleVacanciesHandler(c *gin.Context) {
 	}
 
 	closedCount, err := h.JobPosts.ReconcileStaleVacancies(c.Request.Context(), in.CrawlerRunID, in.Sources)
+	if errors.Is(err, repositories.ErrNotCrawlerRun) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "crawler_run_id is not a crawler run"})
+		return
+	}
 	if err != nil {
 		respondRepoError(c, "Global snapshot reconciliation sweeping routine failed", err)
 		return
