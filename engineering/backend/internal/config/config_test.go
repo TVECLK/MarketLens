@@ -103,3 +103,49 @@ func TestLoadConfig_SessionIdleWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfig_FormTimeout(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string // "" leaves the variable unset
+		want  time.Duration
+	}{
+		{"unset uses the default of 90 seconds", "", 90 * time.Second},
+		{"a number of seconds", "45", 45 * time.Second},
+		{"not a number uses the default", "soon", 90 * time.Second},
+		{"zero uses the default", "0", 90 * time.Second},
+		{"negative uses the default", "-5", 90 * time.Second},
+		{"exactly 1 hour is accepted", "3600", time.Hour},
+		{"one second over 1 hour uses the default", "3601", 90 * time.Second},
+		{"a number too big for an integer uses the default", "99999999999999999999", 90 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MCP_FORM_TIMEOUT_SECONDS", tt.value)
+			if got := LoadConfig().MCP.FormTimeout; got != tt.want {
+				t.Errorf("FormTimeout = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_DisableForms(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string // "" leaves the variable unset
+		want  bool
+	}{
+		{"unset leaves forms on", "", false},
+		{"true turns forms off", "true", true},
+		{"false leaves forms on", "false", false},
+		{"anything else leaves forms on", "yes", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MCP_DISABLE_ELICITATION", tt.value)
+			if got := LoadConfig().MCP.DisableForms; got != tt.want {
+				t.Errorf("DisableForms = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

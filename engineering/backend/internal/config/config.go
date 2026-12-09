@@ -30,6 +30,12 @@ type MCPConfig struct {
 	// SessionIdleWindow is how long a running newspaper upload session can go
 	// without saving a batch before another user may replace it.
 	SessionIdleWindow time.Duration
+	// FormTimeout is how long one of the server's own forms (Yes / No, source
+	// select) may wait for the user before the question is asked in the chat.
+	FormTimeout time.Duration
+	// DisableForms stops the server showing its own forms at all: every
+	// question is asked in the chat.
+	DisableForms bool
 }
 
 // Validate reports missing or malformed MCP settings. PublicBaseURL is put
@@ -142,6 +148,8 @@ func LoadConfig() *Config {
 			ResourceID:        os.Getenv("MCP_RESOURCE_ID"),
 			PublicBaseURL:     os.Getenv("MCP_PUBLIC_BASE_URL"),
 			SessionIdleWindow: envMinutesOrDefault("MCP_SESSION_IDLE_MINUTES", 180),
+			FormTimeout:       envSecondsOrDefault("MCP_FORM_TIMEOUT_SECONDS", 90),
+			DisableForms:      os.Getenv("MCP_DISABLE_ELICITATION") == "true",
 		},
 		Server: ServerConfig{
 			Port:       envOrDefault("PORT", "8080"),
@@ -185,6 +193,21 @@ func envMinutesOrDefault(key string, defMinutes int64) time.Duration {
 		}
 	}
 	return time.Duration(minutes) * time.Minute
+}
+
+const maxDurationSeconds = 60 * 60
+
+// envSecondsOrDefault reads a number of seconds from an env var and returns it
+// as a duration. An unset, non-numeric, zero, negative or too large value falls
+// back to defSeconds: a value above maxDurationSeconds (1 hour) is rejected.
+func envSecondsOrDefault(key string, defSeconds int64) time.Duration {
+	seconds := defSeconds
+	if val := os.Getenv(key); val != "" {
+		if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 && n <= maxDurationSeconds {
+			seconds = n
+		}
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // envFloatOrDefault reads a float env var, falling back to def if it's

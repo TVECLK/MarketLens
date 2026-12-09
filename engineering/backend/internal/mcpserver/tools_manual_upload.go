@@ -58,6 +58,22 @@ const askFallbackHint = "Ask it with your client's tappable multiple-choice ques
 var startUploadQuestion = fmt.Sprintf("All job vacancies from this newspaper must be uploaded in a single session. "+
 	"They are submitted in batches of at most %d vacancies. Are you ready to proceed?", maxJobsPerSubmit)
 
+// startQuestionInChat is the error that makes the model ask the start question
+// itself, because the form cannot be used (reason says why).
+func startQuestionInChat(reason string) error {
+	return userErrorf("%s. Ask the user: %q with the options Yes and No. %s "+
+		"Then call this tool again with user_confirmed=true only after their explicit yes", reason, startUploadQuestion, askFallbackHint)
+}
+
+// confirmInChat is the error that makes the model ask for the confirmation
+// itself, because the form cannot be used (reason says why). Nothing has been
+// saved when it is returned.
+func confirmInChat(reason string) error {
+	return fmt.Errorf("%s: show the extracted jobs to the user in the chat, then ask "+
+		"Save these vacancies? with the options Yes, No and Edit. %s "+
+		"Call this tool again with user_confirmed=true only after their explicit yes", reason, askFallbackHint)
+}
+
 // defaultSessionIdleWindow is how long a running upload session can go without
 // saving a batch before another user may replace it. A session that is idle for
 // longer is treated as abandoned, since nothing else ever closes it. It can be
@@ -196,7 +212,7 @@ const (
 // could not be shown or answered, or it was accepted without a valid choice,
 // the result is sourceInChat.
 func askForSource(ctx context.Context, session *mcp.ServerSession, names []string) (status, source string) {
-	res, err := session.Elicit(ctx, &mcp.ElicitParams{
+	res, err := elicit(ctx, session, &mcp.ElicitParams{
 		Message: "Select the newspaper this image came from. " + noMatchingSourceMessage,
 		RequestedSchema: formSchema(map[string]any{
 			"source": map[string]any{
@@ -223,7 +239,7 @@ func askForSource(ctx context.Context, session *mcp.ServerSession, names []strin
 // edits the user typed in a follow-up form. A declined or dismissed form
 // counts as No, so nothing is ever saved without an explicit Yes.
 func confirmSubmission(ctx context.Context, session *mcp.ServerSession, source string, jobs []newspaperJob, ignored int) (choice, edits string, err error) {
-	res, err := session.Elicit(ctx, &mcp.ElicitParams{
+	res, err := elicit(ctx, session, &mcp.ElicitParams{
 		Message: confirmationMessage(source, jobs, ignored),
 		RequestedSchema: formSchema(map[string]any{
 			"decision": map[string]any{
@@ -249,7 +265,7 @@ func confirmSubmission(ctx context.Context, session *mcp.ServerSession, source s
 		return confirmNo, "", nil
 	}
 
-	res, err = session.Elicit(ctx, &mcp.ElicitParams{
+	res, err = elicit(ctx, session, &mcp.ElicitParams{
 		Message: "What edits do you want to make to the extracted vacancies?",
 		RequestedSchema: formSchema(map[string]any{
 			"edits": map[string]any{
@@ -259,6 +275,11 @@ func confirmSubmission(ctx context.Context, session *mcp.ServerSession, source s
 			},
 		}),
 	})
+	if errors.Is(err, errFormTimeout) {
+		// The user chose Edit but did not answer the follow-up: same as a
+		// dismissed edits form, the model asks what to change in the chat.
+		return confirmEdit, "", nil
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -625,7 +646,7 @@ func manualSource(ctx context.Context, svcs *service.Services, name string) (mod
 // askYesNo shows a Yes / No form. Only an accepted Yes is true: a No, a
 // declined form or a dismissed one are all false.
 func askYesNo(ctx context.Context, session *mcp.ServerSession, message, title string) (bool, error) {
-	res, err := session.Elicit(ctx, &mcp.ElicitParams{
+	res, err := elicit(ctx, session, &mcp.ElicitParams{
 		Message: message,
 		RequestedSchema: formSchema(map[string]any{
 			"decision": map[string]any{
@@ -655,7 +676,7 @@ const (
 // dismissed, or was answered with something else: nothing is ever finished
 // without an explicit Finish.
 func askContinueOrFinish(ctx context.Context, session *mcp.ServerSession, saved int) string {
-	res, err := session.Elicit(ctx, &mcp.ElicitParams{
+	res, err := elicit(ctx, session, &mcp.ElicitParams{
 		Message: fmt.Sprintf("Saved %d vacancies. Submit more, or finish this upload? "+
 			"Finishing closes earlier vacancies of this source that were not in any image of this session.", saved),
 		RequestedSchema: formSchema(map[string]any{
@@ -696,7 +717,7 @@ func nextStepAfterSave(ctx context.Context, req *mcp.CallToolRequest, moreFromIm
 	if moreFromImage {
 		return nextStepContinue
 	}
-	if !clientSupportsElicitation(req) {
+	if !formPolicyFrom(ctx).usable(req) {
 		return nextStepAskUser
 	}
 	return askContinueOrFinish(ctx, req.Session, saved)
@@ -772,6 +793,9 @@ func busyMessage(sourceName string, busy *service.UploadSessionBusyError) string
 func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, in startNewspaperUploadInput, userID string, idle time.Duration) (startNewspaperUploadOutput, error) {
 	if canAsk {
 		ready, err := askYesNo(ctx, session, startUploadQuestion, "Ready to proceed?")
+		if errors.Is(err, errFormTimeout) {
+			return startNewspaperUploadOutput{}, startQuestionInChat("the question form was not answered in time")
+		}
 		if err != nil {
 			return startNewspaperUploadOutput{}, fmt.Errorf("could not get the user's answer, nothing was started: %w", err)
 		}
@@ -779,8 +803,7 @@ func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, s
 			return startNewspaperUploadOutput{Status: startCancelled, Message: "The user chose No. Nothing was started."}, nil
 		}
 	} else if !in.UserConfirmed {
-		return startNewspaperUploadOutput{}, userErrorf("this client cannot show a question form. Ask the user: %q with the options Yes and No. %s "+
-			"Then call this tool again with user_confirmed=true only after their explicit yes", startUploadQuestion, askFallbackHint)
+		return startNewspaperUploadOutput{}, startQuestionInChat("this client cannot show a question form")
 	}
 
 	source, out, done, err := chooseStartSource(ctx, session, canAsk, svcs, in.Source)
@@ -919,7 +942,7 @@ func buildRawJobs(runID uint, batch int64, source models.Source, jobs []newspape
 // cancelled when the process starts shutting down; a submission in progress
 // then stops retrying, and all ingestion is cut off drainWorkBudget after
 // shutdown began, however late each submission started.
-func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, sessionIdleWindow time.Duration) {
+func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, sessionIdleWindow time.Duration, forms *formPolicy) {
 	budget := newDrainBudget(shutdown, drainWorkBudget)
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -949,7 +972,9 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if err != nil {
 			return nil, nil, err
 		}
-		out, err := startUpload(ctx, req.Session, clientSupportsElicitation(req), svcs, in, userID, sessionIdleWindow)
+		ctx = withFormPolicy(ctx, forms)
+		logFormSupport(req, forms)
+		out, err := startUpload(ctx, req.Session, forms.usable(req), svcs, in, userID, sessionIdleWindow)
 		if err != nil {
 			return nil, nil, toolErrorUnlessUser("start_newspaper_upload", err)
 		}
@@ -1002,6 +1027,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if ingestionSvc == nil {
 			return nil, nil, fmt.Errorf("newspaper vacancy submission is unavailable: the LLM is not configured on the MCP server.")
 		}
+		ctx = withFormPolicy(ctx, forms)
 
 		if len(in.Jobs) == 0 {
 			return nil, nil, fmt.Errorf("jobs list must not be empty - extract at least one job from the image first")
@@ -1042,8 +1068,11 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 
 		// Confirm only after the cheap checks above, so the user is never asked
 		// to approve a submission that would be rejected anyway.
-		if clientSupportsElicitation(req) {
+		if forms.usable(req) {
 			choice, edits, shuttingDown, err := confirmUnlessShuttingDown(ctx, shutdown, req.Session, source.Name, jobs, ignored)
+			if errors.Is(err, errFormTimeout) {
+				return nil, nil, confirmInChat("the confirmation form was not answered in time, so nothing was saved")
+			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("could not get the user's confirmation, nothing was saved: %w", err)
 			}
@@ -1068,10 +1097,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 				return nil, submitDecisionOutput{Status: "edits_requested", Edits: edits, Message: msg}, nil
 			}
 		} else if !in.UserConfirmed {
-			return nil, nil, fmt.Errorf(
-				"this client cannot show a confirmation form: show the extracted jobs to the user in the chat, then ask " +
-					"Save these vacancies? with the options Yes, No and Edit. " + askFallbackHint +
-					" Call this tool again with user_confirmed=true only after their explicit yes")
+			return nil, nil, confirmInChat("this client cannot show a confirmation form")
 		}
 
 		if err := svcs.CrawlerRuns.TouchSessionActivity(ctx, run.ID); err != nil {
