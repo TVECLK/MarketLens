@@ -447,6 +447,7 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 		name         string
 		sources      []string
 		unknownRun   bool
+		uploadRun    bool // reconcile with a newspaper upload session instead
 		wantAffected int64
 		wantExpired  []string
 		wantErr      error
@@ -507,6 +508,12 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			unknownRun: true,
 			wantErr:    gorm.ErrRecordNotFound,
 		},
+		{
+			name:      "a newspaper upload session is not a crawler run",
+			sources:   []string{"Rooster"},
+			uploadRun: true,
+			wantErr:   repositories.ErrNotCrawlerRun,
+		},
 	}
 
 	for _, tt := range tests {
@@ -549,6 +556,13 @@ func TestStore_ReconcileStaleVacancies(t *testing.T) {
 			runID := currentRunID
 			if tt.unknownRun {
 				runID = 9999
+			}
+			if tt.uploadRun {
+				upload := models.CrawlerRun{Status: "RUNNING", Kind: models.CrawlerRunKindManualUpload, SourceID: &manualID, CreatedBy: "uploader"}
+				if err := db.Create(&upload).Error; err != nil {
+					t.Fatalf("failed to create upload session: %v", err)
+				}
+				runID = upload.ID
 			}
 
 			affected, err := store.ReconcileStaleVacancies(context.Background(), runID, tt.sources)

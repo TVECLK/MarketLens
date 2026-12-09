@@ -227,6 +227,14 @@ func (r *Store) updateDuplicateJob(ctx context.Context, jobPostID uint, crawlerR
 	})
 }
 
+// ErrNotCrawlerRun means the run is not a web crawler run, so it cannot be used
+// to reconcile crawler sources. A newspaper upload session is reconciled only
+// by FinishUploadSession, for its own source.
+var ErrNotCrawlerRun = errors.New("run is not a crawler run")
+
+// ReconcileStaleVacancies closes the open jobs of the named sources that
+// currentRunID did not see. The run must be a web crawler run (kind CRAWLER):
+// a newspaper upload session returns ErrNotCrawlerRun and closes nothing.
 func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, sources []string) (int64, error) {
 	// Nothing to reconcile without a source; skip the database round trip
 	if len(sources) == 0 {
@@ -239,6 +247,9 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 		var run models.CrawlerRun
 		if err := tx.First(&run, currentRunID).Error; err != nil {
 			return err
+		}
+		if run.Kind != models.CrawlerRunKindCrawler {
+			return ErrNotCrawlerRun
 		}
 
 		var err error
