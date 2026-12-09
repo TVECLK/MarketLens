@@ -87,6 +87,8 @@ Never save without the user's explicit Yes, never finish a session the user did 
 
 type options struct {
 	sessionIdleWindow time.Duration
+	formTimeout       time.Duration
+	formsDisabled     bool
 }
 
 // Option changes a setting of the server built by New.
@@ -100,6 +102,26 @@ func WithSessionIdleWindow(d time.Duration) Option {
 		if d > 0 {
 			o.sessionIdleWindow = d
 		}
+	}
+}
+
+// WithFormTimeout sets how long one of the server's own forms (Yes / No, source
+// select) may wait for the user. After that the question is asked in the chat
+// instead, so a client that cannot really show forms does not hold the request
+// open until a gateway cuts it. A zero or negative value keeps the default.
+func WithFormTimeout(d time.Duration) Option {
+	return func(o *options) {
+		if d > 0 {
+			o.formTimeout = d
+		}
+	}
+}
+
+// WithFormsDisabled stops the server showing its own forms to any client: every
+// question is asked in the chat.
+func WithFormsDisabled(disabled bool) Option {
+	return func(o *options) {
+		o.formsDisabled = disabled
 	}
 }
 
@@ -211,7 +233,7 @@ func bridgeTokenInfo(next http.Handler) http.Handler {
 // drainWorkBudget, so it can close its crawler run and answer before
 // shutdownGracePeriod runs out.
 func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, opts ...Option) *mcp.Server {
-	cfg := options{sessionIdleWindow: defaultSessionIdleWindow}
+	cfg := options{sessionIdleWindow: defaultSessionIdleWindow, formTimeout: defaultFormTimeout}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
@@ -224,7 +246,7 @@ func New(shutdown context.Context, svcs *service.Services, ingestionSvc *ingesti
 	registerLookupTools(server, svcs)
 	registerHierarchyTools(server, svcs)
 	registerAnalysisTools(server, svcs)
-	registerManualUploadTools(server, shutdown, svcs, ingestionSvc, cfg.sessionIdleWindow)
+	registerManualUploadTools(server, shutdown, svcs, ingestionSvc, cfg.sessionIdleWindow, newFormPolicy(cfg.formTimeout, cfg.formsDisabled))
 
 	return server
 }
