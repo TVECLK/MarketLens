@@ -119,8 +119,68 @@ func isUniqueViolation(err error) bool {
 //     *UploadSessionBusyError.
 //
 // The database allows only one running session per source, so two starts at the
-// same moment cannot both succeed: the second is refused the same way.
-func (r *Store) CreateManualUploadSession(ctx context.Context, sourceID uint, userID string, idleWindow time.Duration) (run models.CrawlerRun, resumed bool, err error) {
+// same moment cannot both succeed. The one that loses reads the winning session
+// and is treated like any other start against it: resumed if it is the
+// caller's own, refused if it belongs to someone else. If the winner has ended
+// in the meantime the start is tried once more; if that also cannot be
+// resolved the result is a *UploadSessionBusyError with no last-activity time.
+func (r *Store) CreateManualUploadSession(ctx context.Context, sourceID uint, userID string, idleWindow time.Duration) (models.CrawlerRun, bool, error) {
+	const attempts = 2
+	for attempt := 1; ; attempt++ {
+		run, resumed, err := r.startManualUploadSessionOnce(ctx, sourceID, userID, idleWindow)
+		if err == nil {
+			return run, resumed, nil
+		}
+		var busy *UploadSessionBusyError
+		if errors.As(err, &busy) {
+			return models.CrawlerRun{}, false, err
+		}
+		if !isUniqueViolation(err) {
+			return models.CrawlerRun{}, false, fmt.Errorf("starting upload session: %w", err)
+		}
+
+		run, resumed, retry, err := r.resolveStartConflict(ctx, sourceID, userID)
+		if !retry {
+			return run, resumed, err
+		}
+		if attempt == attempts {
+			return models.CrawlerRun{}, false, &UploadSessionBusyError{}
+		}
+	}
+}
+
+// resolveStartConflict decides what a start that lost to a concurrent start
+// returns. The failed transaction cannot be reused, so it reads the winning
+// running session in a fresh query: the caller's own session is resumed,
+// another user's makes the start busy, and no winner (it ended in between)
+// asks for a retry.
+func (r *Store) resolveStartConflict(ctx context.Context, sourceID uint, userID string) (run models.CrawlerRun, resumed, retry bool, err error) {
+	var winner models.CrawlerRun
+	findErr := r.db.WithContext(ctx).
+		Where("status = ? AND kind = ? AND source_id = ?", "RUNNING", models.CrawlerRunKindManualUpload, sourceID).
+		Take(&winner).Error
+	if errors.Is(findErr, gorm.ErrRecordNotFound) {
+		return models.CrawlerRun{}, false, true, nil
+	}
+	if findErr != nil {
+		return models.CrawlerRun{}, false, false, fmt.Errorf("starting upload session: %w", findErr)
+	}
+	if winner.CreatedBy != userID {
+		return models.CrawlerRun{}, false, false, &UploadSessionBusyError{LastActivityAt: lastActivity(winner)}
+	}
+	now := time.Now()
+	if err := r.db.WithContext(ctx).Model(&models.CrawlerRun{}).Where("id = ?", winner.ID).
+		Update("last_activity_at", &now).Error; err != nil {
+		return models.CrawlerRun{}, false, false, fmt.Errorf("starting upload session: %w", err)
+	}
+	winner.LastActivityAt = &now
+	return winner, true, false, nil
+}
+
+// startManualUploadSessionOnce is one attempt to start the session. It returns
+// the database's unique violation as it is, for CreateManualUploadSession to
+// resolve.
+func (r *Store) startManualUploadSessionOnce(ctx context.Context, sourceID uint, userID string, idleWindow time.Duration) (run models.CrawlerRun, resumed bool, err error) {
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now()
 
@@ -167,14 +227,7 @@ func (r *Store) CreateManualUploadSession(ctx context.Context, sourceID uint, us
 		return tx.Create(&run).Error
 	})
 	if err != nil {
-		var busy *UploadSessionBusyError
-		if errors.As(err, &busy) {
-			return models.CrawlerRun{}, false, err
-		}
-		if isUniqueViolation(err) {
-			return models.CrawlerRun{}, false, &UploadSessionBusyError{}
-		}
-		return models.CrawlerRun{}, false, fmt.Errorf("starting upload session: %w", err)
+		return models.CrawlerRun{}, false, err
 	}
 	return run, resumed, nil
 }

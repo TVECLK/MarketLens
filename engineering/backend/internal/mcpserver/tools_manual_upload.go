@@ -743,6 +743,20 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 	return out, nil
 }
 
+// busyMessage is what the model is told when a start is refused as busy. With a
+// known last-activity time the session belongs to another user. Without one
+// (two starts collided and the winner could not be identified) it is not known
+// whose session it is, so the message does not blame anyone.
+func busyMessage(sourceName string, busy *service.UploadSessionBusyError) string {
+	if busy.LastActivityAt.IsZero() {
+		return fmt.Sprintf("An upload session for %q is already in progress, or was started at this very moment. Nothing was started. "+
+			"Tell the user, wait a moment and call start_newspaper_upload again; if this keeps happening, ask who else is uploading for this source.", sourceName)
+	}
+	return fmt.Sprintf("Another user has an upload session for %q in progress (last used %d minutes ago). Nothing was started, so their session is not affected. "+
+		"Tell the user, and suggest asking them to finish it, or trying again later: a session that stays idle is replaced.",
+		sourceName, int(time.Since(busy.LastActivityAt).Minutes()))
+}
+
 // startUpload runs the start of an upload session: the Yes / No question, the
 // source, and creating, resuming or refusing the session. The database allows
 // one running session per source, and starting one never ends any other run, so
@@ -769,15 +783,10 @@ func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, s
 	run, resumed, err := svcs.CrawlerRuns.CreateManualUploadSession(ctx, source.ID, userID, idle)
 	var busy *service.UploadSessionBusyError
 	if errors.As(err, &busy) {
-		message := fmt.Sprintf("Another user has an upload session for %q in progress", source.Name)
-		if !busy.LastActivityAt.IsZero() {
-			message += fmt.Sprintf(" (last used %d minutes ago)", int(time.Since(busy.LastActivityAt).Minutes()))
-		}
 		return startNewspaperUploadOutput{
-			Status: startSourceBusy,
-			Source: source.Name,
-			Message: message + ". Nothing was started, so their session is not affected. Tell the user, and suggest asking them to finish it, " +
-				"or trying again later: a session that stays idle is replaced.",
+			Status:  startSourceBusy,
+			Source:  source.Name,
+			Message: busyMessage(source.Name, busy),
 		}, nil
 	}
 	if err != nil {

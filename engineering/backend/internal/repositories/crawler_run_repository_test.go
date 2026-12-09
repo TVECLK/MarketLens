@@ -435,3 +435,65 @@ func TestStore_FinishUploadSession(t *testing.T) {
 		}
 	})
 }
+
+// TestStore_ResolveStartConflict checks what a start returns after it lost to a
+// concurrent start for the same source. The unique index allows only one
+// running session per source, so the loser must read the winner and act on who
+// owns it.
+func TestStore_ResolveStartConflict(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("the winner is the caller's own session: it is resumed", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		winner, _, _ := store.CreateManualUploadSession(ctx, src, "alice", idleWindow)
+		setLastActivity(t, db, winner.ID, time.Hour)
+
+		run, resumed, retry, err := store.ResolveStartConflictForTest(ctx, src, "alice")
+		if err != nil || !resumed || retry || run.ID != winner.ID {
+			t.Fatalf("run %d, resumed %v, retry %v, err %v; want session %d resumed", run.ID, resumed, retry, err, winner.ID)
+		}
+		if got := loadRun(t, db, winner.ID); time.Since(*got.LastActivityAt) > time.Minute {
+			t.Errorf("last activity was not refreshed: %v", got.LastActivityAt)
+		}
+	})
+
+	t.Run("the winner is another user's session: busy, with its last activity", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		winner, _, _ := store.CreateManualUploadSession(ctx, src, "alice", idleWindow)
+		setLastActivity(t, db, winner.ID, 12*time.Minute)
+
+		_, resumed, retry, err := store.ResolveStartConflictForTest(ctx, src, "bob")
+
+		var busy *repositories.UploadSessionBusyError
+		if !errors.As(err, &busy) || resumed || retry {
+			t.Fatalf("resumed %v, retry %v, err %v; want *UploadSessionBusyError", resumed, retry, err)
+		}
+		if age := time.Since(busy.LastActivityAt); age < 11*time.Minute || age > 13*time.Minute {
+			t.Errorf("busy error says last active %v ago, want about 12 minutes", age)
+		}
+	})
+
+	t.Run("no running winner: a retry is asked for", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		src := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		other := seedSourceOf(t, db, "Lankadeepa", models.SourceTypeManual, true)
+		ended, _, _ := store.CreateManualUploadSession(ctx, src, "alice", idleWindow)
+		if err := store.CompleteCrawlerRun(ctx, ended.ID, "COMPLETED"); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+		// A running session of another source is not a winner either.
+		if _, _, err := store.CreateManualUploadSession(ctx, other, "alice", idleWindow); err != nil {
+			t.Fatalf("other source's session: %v", err)
+		}
+
+		run, resumed, retry, err := store.ResolveStartConflictForTest(ctx, src, "alice")
+		if err != nil || resumed || !retry || run.ID != 0 {
+			t.Fatalf("run %d, resumed %v, retry %v, err %v; want a retry", run.ID, resumed, retry, err)
+		}
+	})
+}

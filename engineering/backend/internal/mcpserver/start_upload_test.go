@@ -580,3 +580,26 @@ func TestWithSessionIdleWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestBusyMessage(t *testing.T) {
+	t.Run("a known last activity: another user's session", func(t *testing.T) {
+		msg := busyMessage("Daily News", &service.UploadSessionBusyError{LastActivityAt: time.Now().Add(-30 * time.Minute)})
+		for _, want := range []string{"Another user", "Daily News", "30 minutes ago", "Nothing was started"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("message %q does not contain %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("an unknown last activity: nobody is blamed and the retry is explained", func(t *testing.T) {
+		msg := busyMessage("Daily News", &service.UploadSessionBusyError{})
+		for _, want := range []string{"already in progress", "Nothing was started", "call start_newspaper_upload again", "ask who else is uploading"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("message %q does not contain %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "Another user") || strings.Contains(msg, "minutes ago") {
+			t.Errorf("message %q assumes another user or a time it does not know", msg)
+		}
+	})
+}
