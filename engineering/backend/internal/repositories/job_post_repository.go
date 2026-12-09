@@ -155,7 +155,6 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 	}
 
 	var affectedRows int64
-	now := time.Now()
 
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var run models.CrawlerRun
@@ -163,27 +162,9 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 			return err
 		}
 
-		// Only active, non-deleted sources are reconciled, whatever their type:
-		// a source disabled or deleted mid-run keeps its open jobs.
-		const staleCond = "(crawler_run_id IS NULL OR crawler_run_id <> ?) AND end_date IS NULL AND source_id IN (SELECT id FROM source WHERE name IN ? AND is_active = ? AND deleted_at IS NULL)"
-		staleArgs := []interface{}{currentRunID, sources, true}
-		stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
-
-		if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {
-			return err
-		}
-
-		result := tx.Model(&models.JobMetaData{}).
-			Where(staleCond, staleArgs...).
-			Updates(map[string]interface{}{
-				"end_date": &now,
-			})
-		if result.Error != nil {
-			return result.Error
-		}
-
-		affectedRows = result.RowsAffected
-		return nil
+		var err error
+		affectedRows, err = closeStaleVacancies(tx, currentRunID, sources)
+		return err
 	})
 
 	if err != nil {
@@ -191,4 +172,32 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 	}
 
 	return affectedRows, nil
+}
+
+// closeStaleVacancies closes the open jobs of the named sources that are not
+// stamped with currentRunID and removes their LSH rows. It runs inside the
+// caller's transaction, so the caller can make it atomic with other changes.
+func closeStaleVacancies(tx *gorm.DB, currentRunID uint, sources []string) (int64, error) {
+	now := time.Now()
+
+	// Only active, non-deleted sources are reconciled, whatever their type:
+	// a source disabled or deleted mid-run keeps its open jobs.
+	const staleCond = "(crawler_run_id IS NULL OR crawler_run_id <> ?) AND end_date IS NULL AND source_id IN (SELECT id FROM source WHERE name IN ? AND is_active = ? AND deleted_at IS NULL)"
+	staleArgs := []interface{}{currentRunID, sources, true}
+	stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
+
+	if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {
+		return 0, err
+	}
+
+	result := tx.Model(&models.JobMetaData{}).
+		Where(staleCond, staleArgs...).
+		Updates(map[string]interface{}{
+			"end_date": &now,
+		})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+
+	return result.RowsAffected, nil
 }

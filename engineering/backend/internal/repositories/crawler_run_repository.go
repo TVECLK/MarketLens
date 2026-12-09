@@ -124,6 +124,9 @@ func (r *Store) CreateManualUploadSession(ctx context.Context, sourceID uint, us
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now()
 
+		// Locks the running session's row. FinishUploadSession locks the same row,
+		// so a session being finished cannot be replaced halfway, and a replaced
+		// session cannot be finished afterwards.
 		var existing models.CrawlerRun
 		findErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("status = ? AND kind = ? AND source_id = ?", "RUNNING", models.CrawlerRunKindManualUpload, sourceID).
@@ -198,4 +201,50 @@ func (r *Store) TouchSessionActivity(ctx context.Context, id uint) error {
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// UploadSessionNotRunningError means the upload session is no longer RUNNING
+// (it finished, or another user replaced it), so it must not close anything.
+type UploadSessionNotRunningError struct {
+	Status string
+}
+
+func (e *UploadSessionNotRunningError) Error() string {
+	return "upload session is not running (status " + e.Status + ")"
+}
+
+// FinishUploadSession ends a newspaper upload session: in one transaction it
+// locks the run, checks it is still RUNNING, closes the source's open jobs that
+// the session did not contain, and marks the run COMPLETED. Doing all of it
+// under the lock matters: CreateManualUploadSession locks the same row to
+// replace an idle session, so the two cannot interleave. Without it, a session
+// replaced between the caller's status check and the reconcile would still
+// close the vacancies its replacement just saved, since they carry another run
+// id. A session that is not RUNNING closes nothing and returns
+// *UploadSessionNotRunningError. It returns the number of vacancies closed.
+func (r *Store) FinishUploadSession(ctx context.Context, runID uint, sourceName string) (int64, error) {
+	var closed int64
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var run models.CrawlerRun
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, runID).Error; err != nil {
+			return err
+		}
+		if run.Status != "RUNNING" {
+			return &UploadSessionNotRunningError{Status: run.Status}
+		}
+
+		n, err := closeStaleVacancies(tx, runID, []string{sourceName})
+		if err != nil {
+			return err
+		}
+		closed = n
+
+		now := time.Now()
+		return tx.Model(&models.CrawlerRun{}).Where("id = ?", runID).
+			Updates(map[string]interface{}{"status": "COMPLETED", "finished_at": &now}).Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	return closed, nil
 }

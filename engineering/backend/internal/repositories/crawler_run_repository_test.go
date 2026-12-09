@@ -246,3 +246,106 @@ func TestStore_GetUploadSessionAndTouch(t *testing.T) {
 		t.Errorf("touching an unknown run: err = %v, want not found", err)
 	}
 }
+
+func TestStore_FinishUploadSession(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("closes this source's stale jobs and completes the session together", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		ld := seedSourceOf(t, db, "Lankadeepa", models.SourceTypeManual, true)
+		old, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+		if err := store.CompleteCrawlerRun(ctx, old.ID, "COMPLETED"); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+		session, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+
+		stale := seedActiveJob(t, db, "stale", 1, &dn, &old.ID, "bucket_stale")
+		inSession := seedActiveJob(t, db, "in session", 1, &dn, &session.ID, "bucket_in")
+		otherSource := seedActiveJob(t, db, "other source", 1, &ld, &old.ID, "bucket_other")
+
+		closed, err := store.FinishUploadSession(ctx, session.ID, "Daily News")
+		if err != nil || closed != 1 {
+			t.Fatalf("closed %d, err %v; want 1 closed", closed, err)
+		}
+		if loadMeta(t, db, stale).EndDate == nil {
+			t.Error("the stale job was not closed")
+		}
+		if countRows(t, db, &models.LshIndex{}, "job_post_id = ?", stale) != 0 {
+			t.Error("the stale job's LSH rows were not removed")
+		}
+		for name, id := range map[string]uint{"a job in the session": inSession, "another source's job": otherSource} {
+			if loadMeta(t, db, id).EndDate != nil {
+				t.Errorf("%s was closed", name)
+			}
+		}
+		if got := loadRun(t, db, session.ID); got.Status != "COMPLETED" || got.FinishedAt == nil {
+			t.Errorf("session = %q (finished %v), want COMPLETED", got.Status, got.FinishedAt)
+		}
+	})
+
+	t.Run("a replaced session closes nothing, not even the replacement's vacancies", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		first, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+		alicesJob := seedActiveJob(t, db, "alice's", 1, &dn, &first.ID, "bucket_a")
+		setLastActivity(t, db, first.ID, idleWindow+time.Hour)
+
+		// Bob replaces the idle session and saves a vacancy before Alice finishes.
+		second, _, err := store.CreateManualUploadSession(ctx, dn, "bob", idleWindow)
+		if err != nil {
+			t.Fatalf("bob's session: %v", err)
+		}
+		bobsJob := seedActiveJob(t, db, "bob's", 1, &dn, &second.ID, "bucket_b")
+
+		closed, err := store.FinishUploadSession(ctx, first.ID, "Daily News")
+
+		var notRunning *repositories.UploadSessionNotRunningError
+		if !errors.As(err, &notRunning) || notRunning.Status != "FAILED" || closed != 0 {
+			t.Fatalf("closed %d, err %v; want *UploadSessionNotRunningError with status FAILED and nothing closed", closed, err)
+		}
+		for name, id := range map[string]uint{"the replacement's vacancy": bobsJob, "the old session's own vacancy": alicesJob} {
+			if loadMeta(t, db, id).EndDate != nil {
+				t.Errorf("%s was closed", name)
+			}
+		}
+		if got := loadRun(t, db, first.ID); got.Status != "FAILED" {
+			t.Errorf("the replaced session is %q, want it left FAILED", got.Status)
+		}
+		if got := loadRun(t, db, second.ID); got.Status != "RUNNING" {
+			t.Errorf("the replacement session is %q, want RUNNING", got.Status)
+		}
+	})
+
+	t.Run("a finished session is refused and closes nothing", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		old, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+		if _, err := store.FinishUploadSession(ctx, old.ID, "Daily News"); err != nil {
+			t.Fatalf("first finish: %v", err)
+		}
+		other := seedCrawlerRun(t, db)
+		job := seedActiveJob(t, db, "job", 1, &dn, &other, "bucket_a")
+
+		closed, err := store.FinishUploadSession(ctx, old.ID, "Daily News")
+
+		var notRunning *repositories.UploadSessionNotRunningError
+		if !errors.As(err, &notRunning) || notRunning.Status != "COMPLETED" || closed != 0 {
+			t.Fatalf("closed %d, err %v; want *UploadSessionNotRunningError with status COMPLETED", closed, err)
+		}
+		if loadMeta(t, db, job).EndDate != nil {
+			t.Error("finishing a finished session closed a vacancy")
+		}
+	})
+
+	t.Run("an unknown run is not found", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		if _, err := store.FinishUploadSession(ctx, 9999, "Daily News"); !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Errorf("err = %v, want not found", err)
+		}
+	})
+}

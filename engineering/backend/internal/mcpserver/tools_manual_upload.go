@@ -715,24 +715,30 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 		return out, sessionEndedError(run)
 	}
 
-	// Reconcile runs under the work context, so a database lock cannot keep it
-	// going past the cutoff and use up the time reserved to answer. It is one
-	// transaction: if the budget cancels it, nothing is closed.
+	// Closing runs under the work context, so a database lock cannot keep it
+	// going past the cutoff and use up the time reserved to answer. Closing the
+	// vacancies and marking the session COMPLETED is one transaction that
+	// re-checks the session is still running: if it was replaced since the check
+	// above, nothing is closed.
 	workCtx, cancelWork := budget.withCutoff(ctx)
 	defer cancelWork()
 
-	closed, err := svcs.JobPosts.ReconcileStaleVacancies(workCtx, crawlerRunID, []string{source.Name})
+	closed, err := svcs.CrawlerRuns.FinishUploadSession(workCtx, crawlerRunID, source.Name)
+	var notRunning *service.UploadSessionNotRunningError
+	if errors.As(err, &notRunning) {
+		if notRunning.Status == runStatusCompleted {
+			out.Message = "This upload session was already finished."
+			return out, nil
+		}
+		return out, sessionEndedError(models.CrawlerRun{ID: crawlerRunID, Status: notRunning.Status})
+	}
 	if err != nil {
-		log.Printf("reconcile after manual run %d failed: %v", crawlerRunID, err)
+		log.Printf("finishing manual run %d failed: %v", crawlerRunID, err)
 		out.Message = "The vacancies are saved, but the upload could not be finished."
 		out.ReconcileNote = reconcileFailedNote(workCtx.Err() != nil)
 		return out, nil
 	}
 	out.ReconciledStaleJobs = closed
-	if err := svcs.CrawlerRuns.CompleteCrawlerRun(context.WithoutCancel(ctx), crawlerRunID, runStatusCompleted); err != nil {
-		log.Printf("failed to close crawler run %d as %s: %v", crawlerRunID, runStatusCompleted, err)
-		out.ReconcileNote = "earlier vacancies were closed, but the session could not be marked finished; call finish_newspaper_upload again"
-	}
 	out.Message = fmt.Sprintf("Upload finished. %d earlier vacancies of this source that were not in this session were closed.", closed)
 	return out, nil
 }

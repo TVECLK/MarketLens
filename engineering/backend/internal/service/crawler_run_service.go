@@ -11,6 +11,10 @@ import (
 // upload session for the source.
 type UploadSessionBusyError = repositories.UploadSessionBusyError
 
+// UploadSessionNotRunningError is returned when finishing an upload session that
+// is no longer running.
+type UploadSessionNotRunningError = repositories.UploadSessionNotRunningError
+
 // CrawlerRunService fronts the Store's crawler-run tracking methods.
 type CrawlerRunService struct {
 	store *repositories.Store
@@ -61,4 +65,11 @@ func (s *CrawlerRunService) GetUploadSession(ctx context.Context, id uint) (mode
 // TouchSessionActivity records that the upload session was just used.
 func (s *CrawlerRunService) TouchSessionActivity(ctx context.Context, id uint) error {
 	return s.store.TouchSessionActivity(ctx, id)
+}
+
+// FinishUploadSession closes the source's vacancies that the upload session did
+// not contain and marks the session COMPLETED, atomically and only if it is
+// still running. It returns the number of vacancies closed.
+func (s *CrawlerRunService) FinishUploadSession(ctx context.Context, runID uint, sourceName string) (int64, error) {
+	return s.store.FinishUploadSession(ctx, runID, sourceName)
 }
