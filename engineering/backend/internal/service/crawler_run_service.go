@@ -4,6 +4,7 @@ import (
 	"context"
 	"marketlens-go-backend/internal/models"
 	"marketlens-go-backend/internal/repositories"
+	"time"
 )
 
 // CrawlerRunService fronts the Store's crawler-run tracking methods.
@@ -39,4 +40,10 @@ func (s *CrawlerRunService) CompleteCrawlerRun(ctx context.Context, id uint, sta
 		return ValidationErrorf("status must be one of COMPLETED, FAILED")
 	}
 	return s.store.CompleteCrawlerRun(ctx, id, status)
+}
+
+// ActiveManualSession returns when the newest running upload session with saved
+// jobs for the source started, or nil if there is none since the given time.
+func (s *CrawlerRunService) ActiveManualSession(ctx context.Context, sourceName string, since time.Time) (*time.Time, error) {
+	return s.store.ActiveManualSession(ctx, sourceName, since)
 }

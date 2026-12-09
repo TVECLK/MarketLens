@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"errors"
 	"marketlens-go-backend/internal/models"
 	"time"
 
@@ -64,4 +65,27 @@ func (r *Store) CompleteCrawlerRun(ctx context.Context, id uint, status string) 
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// ActiveManualSession returns when the newest running session that has saved
+// jobs for the named source started, or nil if there is none. Only runs that
+// started after since count, so a session that was abandoned long ago stops
+// blocking the source. A manual source only receives jobs from manual uploads,
+// so a running run with jobs for it is a manual upload session. A session that
+// has not saved anything yet is not found.
+func (r *Store) ActiveManualSession(ctx context.Context, sourceName string, since time.Time) (*time.Time, error) {
+	var run models.CrawlerRun
+	err := r.db.WithContext(ctx).
+		Where("status = ? AND started_at > ?", "RUNNING", since).
+		Where("EXISTS (SELECT 1 FROM meta_data m JOIN source s ON s.id = m.source_id "+
+			"WHERE m.crawler_run_id = crawler_runs.id AND s.name = ? AND s.deleted_at IS NULL)", sourceName).
+		Order("started_at DESC").
+		Take(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return run.StartedAt, nil
 }

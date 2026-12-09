@@ -1102,7 +1102,7 @@ func TestFallbackHintReachesTheModel(t *testing.T) {
 	}
 	for _, tool := range tools.Tools {
 		switch tool.Name {
-		case "start_newspaper_upload", "select_manual_source", "submit_newspaper_vacancies":
+		case "start_newspaper_upload", "submit_newspaper_vacancies":
 			if !strings.Contains(tool.Description, "tappable") {
 				t.Errorf("%s description does not mention the tappable fallback", tool.Name)
 			}

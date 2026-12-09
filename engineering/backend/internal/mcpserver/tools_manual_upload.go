@@ -58,20 +58,37 @@ const askFallbackHint = "Ask it with your client's tappable multiple-choice ques
 var startUploadQuestion = fmt.Sprintf("All job vacancies from this newspaper must be uploaded in a single session. "+
 	"They are submitted in batches of at most %d vacancies. Are you ready to proceed?", maxJobsPerSubmit)
 
+// activeSessionWindow is how long a running upload session that has saved jobs
+// keeps blocking another session for the same source. A session older than this
+// is treated as abandoned, since nothing else ever closes it.
+const activeSessionWindow = 3 * time.Hour
+
+// Values of startNewspaperUploadOutput.Status.
+const (
+	startStarted      = "started"
+	startCancelled    = "cancelled"
+	startChooseSource = "choose_source"
+	startSourceBusy   = "source_busy"
+	startNoSources    = "no_sources"
+)
+
 type startNewspaperUploadInput struct {
-	UserConfirmed bool `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the question form (the tool then tells you so): set to true ONLY after you asked the user the question in the chat and they explicitly said yes. Never set this on your own."`
+	Source        string `json:"source,omitempty" jsonschema:"name of the manual source (newspaper) the images come from, exactly as listed by this tool. Leave empty on the first call: the user is asked to pick one, or the tool returns the list for you to ask"`
+	UserConfirmed bool   `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the question form (the tool then tells you so): set to true ONLY after you asked the user the question in the chat and they explicitly said yes. Never set this on your own."`
 }
 
 type startNewspaperUploadOutput struct {
-	Status          string `json:"status" jsonschema:"started or cancelled"`
-	CrawlerRunID    uint   `json:"crawler_run_id,omitempty" jsonschema:"the upload session id: pass it to every submit_newspaper_vacancies call and to finish_newspaper_upload"`
-	MaxJobsPerImage int    `json:"max_jobs_per_image,omitempty"`
-	Message         string `json:"message"`
+	Status           string               `json:"status" jsonschema:"started, cancelled, choose_source, source_busy or no_sources"`
+	CrawlerRunID     uint                 `json:"crawler_run_id,omitempty" jsonschema:"the upload session id: pass it to every submit_newspaper_vacancies call and to finish_newspaper_upload"`
+	Source           string               `json:"source,omitempty" jsonschema:"the chosen source: use it for every submit and for finish"`
+	Sources          []manualSourceOutput `json:"sources,omitempty" jsonschema:"the sources the user can pick from, when status is choose_source"`
+	MaxJobsPerSubmit int                  `json:"max_jobs_per_submit,omitempty"`
+	Message          string               `json:"message"`
 }
 
 type finishNewspaperUploadInput struct {
 	CrawlerRunID uint   `json:"crawler_run_id" jsonschema:"the upload session id returned by start_newspaper_upload"`
-	Source       string `json:"source" jsonschema:"name of the manual source chosen for this session, exactly as returned by select_manual_source"`
+	Source       string `json:"source" jsonschema:"name of the manual source chosen for this session, exactly as returned by start_newspaper_upload"`
 }
 
 type finishNewspaperUploadOutput struct {
@@ -84,7 +101,7 @@ type finishNewspaperUploadOutput struct {
 
 type submitNewspaperVacanciesInput struct {
 	CrawlerRunID          uint           `json:"crawler_run_id" jsonschema:"the upload session id returned by start_newspaper_upload"`
-	Source                string         `json:"source" jsonschema:"name of the manual source the user picked via select_manual_source, exactly as returned (e.g. 'Daily News')"`
+	Source                string         `json:"source" jsonschema:"name of the manual source the user picked in start_newspaper_upload, exactly as returned by start_newspaper_upload (e.g. 'Daily News')"`
 	Jobs                  []newspaperJob `json:"jobs" jsonschema:"one batch of job vacancies extracted from a newspaper image; at most 10 are processed, the rest are dropped with a warning"`
 	MoreJobsFromThisImage bool           `json:"more_jobs_from_this_image,omitempty" jsonschema:"set true when this batch is NOT the last one of the current image (more ads on this image still have to be submitted): the user is then not asked Continue or Finish. Leave it false on the last batch of an image"`
 	UserConfirmed         bool           `json:"user_confirmed,omitempty" jsonschema:"only needed when the client cannot show the confirmation form (the tool then tells you so): set to true ONLY after you have shown the jobs and source to the user and they explicitly approved them. Never set this on your own."`
@@ -279,13 +296,6 @@ type manualSourceOutput struct {
 }
 
 const noMatchingSourceMessage = "If there is no matching source, you should add a source from the dashboard and then try again."
-
-type selectManualSourceOutput struct {
-	Status  string               `json:"status" jsonschema:"selected, choose_in_chat, cancelled or no_sources"`
-	Source  string               `json:"source,omitempty"`
-	Sources []manualSourceOutput `json:"sources,omitempty"`
-	Message string               `json:"message"`
-}
 
 type failedVacancyOutput struct {
 	JobRole  string `json:"job_role"`
@@ -555,17 +565,17 @@ func ensureRunningSession(ctx context.Context, svcs *service.Services, crawlerRu
 func manualSource(ctx context.Context, svcs *service.Services, name string) (models.Source, error) {
 	sourceName := strings.TrimSpace(name)
 	if sourceName == "" {
-		return models.Source{}, userErrorf("source is required - call select_manual_source and use the source it returns")
+		return models.Source{}, userErrorf("source is required - call start_newspaper_upload and use the source it returns")
 	}
 	source, err := svcs.Sources.GetSourceByName(ctx, sourceName)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return models.Source{}, userErrorf("source %q is not registered - call select_manual_source and use the source it returns. %s", sourceName, noMatchingSourceMessage)
+		return models.Source{}, userErrorf("source %q is not registered - call start_newspaper_upload and use the source it returns. %s", sourceName, noMatchingSourceMessage)
 	}
 	if err != nil {
 		return models.Source{}, err
 	}
 	if source.Type != models.SourceTypeManual {
-		return models.Source{}, userErrorf("source %q is not a manual source - call select_manual_source and use the source it returns. %s", sourceName, noMatchingSourceMessage)
+		return models.Source{}, userErrorf("source %q is not a manual source - call start_newspaper_upload and use the source it returns. %s", sourceName, noMatchingSourceMessage)
 	}
 	if !source.IsActive {
 		return models.Source{}, userErrorf("source %q is disabled", sourceName)
@@ -696,6 +706,109 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 	return out, nil
 }
 
+// startUpload runs the start of an upload session: the Yes / No question, the
+// source, the check that no other session is running for the same source, and
+// creating the session. The check comes before the run is created because
+// creating a run marks every other running run as failed, which would end the
+// other person's session.
+func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, in startNewspaperUploadInput) (startNewspaperUploadOutput, error) {
+	if canAsk {
+		ready, err := askYesNo(ctx, session, startUploadQuestion, "Ready to proceed?")
+		if err != nil {
+			return startNewspaperUploadOutput{}, fmt.Errorf("could not get the user's answer, nothing was started: %w", err)
+		}
+		if !ready {
+			return startNewspaperUploadOutput{Status: startCancelled, Message: "The user chose No. Nothing was started."}, nil
+		}
+	} else if !in.UserConfirmed {
+		return startNewspaperUploadOutput{}, userErrorf("this client cannot show a question form. Ask the user: %q with the options Yes and No. %s "+
+			"Then call this tool again with user_confirmed=true only after their explicit yes", startUploadQuestion, askFallbackHint)
+	}
+
+	source, out, done, err := chooseStartSource(ctx, session, canAsk, svcs, in.Source)
+	if err != nil || done {
+		return out, err
+	}
+
+	startedAt, err := svcs.CrawlerRuns.ActiveManualSession(ctx, source.Name, time.Now().Add(-activeSessionWindow))
+	if err != nil {
+		return startNewspaperUploadOutput{}, err
+	}
+	if startedAt != nil {
+		return startNewspaperUploadOutput{
+			Status: startSourceBusy,
+			Source: source.Name,
+			Message: fmt.Sprintf("Another upload session for %q is in progress (started %d minutes ago). Nothing was started, "+
+				"so the other session is not affected. Tell the user, and suggest asking the other person to finish it or trying again later.",
+				source.Name, int(time.Since(*startedAt).Minutes())),
+		}, nil
+	}
+
+	run, err := svcs.CrawlerRuns.CreateCrawlerRun(ctx)
+	if err != nil {
+		return startNewspaperUploadOutput{}, err
+	}
+	return startNewspaperUploadOutput{
+		Status:           startStarted,
+		CrawlerRunID:     run.ID,
+		Source:           source.Name,
+		MaxJobsPerSubmit: maxJobsPerSubmit,
+		Message: "Upload session started for " + source.Name + ". Ask the user to upload the first image if they have not already. " +
+			"Read its ads in batches of at most 10, then call submit_newspaper_vacancies with this crawler_run_id and source " +
+			"for each batch, one batch per call. " + showBatchReminder,
+	}, nil
+}
+
+// chooseStartSource finds the source for a new session. done is true when the
+// result is already final (no sources, cancelled, or the list to ask the user).
+func chooseStartSource(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, requested string) (source models.Source, out startNewspaperUploadOutput, done bool, err error) {
+	if strings.TrimSpace(requested) != "" {
+		source, err = manualSource(ctx, svcs, requested)
+		return source, out, false, err
+	}
+
+	active := true
+	sources, err := svcs.Sources.ListSources(ctx, string(models.SourceTypeManual), &active)
+	if err != nil {
+		return source, out, true, err
+	}
+	if len(sources) == 0 {
+		return source, startNewspaperUploadOutput{
+			Status:  startNoSources,
+			Message: "There are no active manual sources. Add a source from the dashboard and then try again.",
+		}, true, nil
+	}
+	names := make([]string, len(sources))
+	list := make([]manualSourceOutput, len(sources))
+	for i, s := range sources {
+		names[i] = s.Name
+		list[i] = manualSourceOutput{ID: s.ID, Name: s.Name}
+	}
+
+	if canAsk {
+		switch status, chosen := askForSource(ctx, session, names); status {
+		case sourceSelected:
+			for _, s := range sources {
+				if s.Name == chosen {
+					return s, out, false, nil
+				}
+			}
+		case sourceCancelled:
+			return source, startNewspaperUploadOutput{
+				Status:  startCancelled,
+				Message: "The user did not select a source, so nothing was started. " + noMatchingSourceMessage,
+			}, true, nil
+		}
+		// The form failed, or was accepted without a valid choice: fall through
+		// to the chat list.
+	}
+	return source, startNewspaperUploadOutput{
+		Status:  startChooseSource,
+		Sources: list,
+		Message: "Ask the user to pick one of these sources. " + askFallbackHint + " Then call this tool again with 'source' set. " + noMatchingSourceMessage,
+	}, true, nil
+}
+
 // registerManualUploadTools registers the newspaper upload tools. shutdown is
 // cancelled when the process starts shutting down; a submission in progress
 // then stops retrying, and all ingestion is cut off drainWorkBudget after
@@ -705,106 +818,29 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "start_newspaper_upload",
-		Description: "Start a newspaper upload session. Call this FIRST, before reading the image or any other upload tool. " +
+		Description: "Start a newspaper upload session. Call this FIRST, before any other upload tool. " +
 			"It asks the user whether they are ready to upload all job vacancies of the newspaper in one session, " +
-			"in batches of at most 10, and shows a Yes / No form. On No (status 'cancelled') stop: nothing was created. " +
-			"On Yes (status 'started') it returns 'crawler_run_id', the session id: pass it to every " +
-			"submit_newspaper_vacancies call and to finish_newspaper_upload. If the client cannot show the form, " +
-			"this tool says so: ask the user the Yes / No question (" + askFallbackHint + ") and call it again with user_confirmed=true " +
-			"only after their explicit yes. If it fails with a missing-scope error, the user may not upload " +
-			"newspaper vacancies: stop and tell them.",
+			"in batches of at most 10 (Yes / No form), then lets the user pick which newspaper (source) the images " +
+			"came from, and starts the session. Results by 'status': 'cancelled' - the user chose No or closed the source " +
+			"box: stop, nothing was created. 'started' - it returns 'crawler_run_id', the session id, and 'source': pass " +
+			"both to every submit_newspaper_vacancies call and to finish_newspaper_upload. 'choose_source' - the client " +
+			"cannot show the source box: ask the user to pick one of the returned 'sources' (" + askFallbackHint + "), " +
+			"then call this tool again with 'source' set (and user_confirmed=true if the Yes / No question was also " +
+			"asked in chat). Never invent a source name. 'source_busy' - another upload session for this source is in " +
+			"progress: tell the user, do not retry, and suggest they ask the other person to finish or try again later. " +
+			"'no_sources' - tell the user to add a source from the dashboard and try again. If the client cannot show " +
+			"the Yes / No form, this tool says so: ask the user the question (" + askFallbackHint + ") and call it " +
+			"again with user_confirmed=true only after their explicit yes. If it fails with a missing-scope error, " +
+			"the user may not upload newspaper vacancies: stop and tell them.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in startNewspaperUploadInput) (*mcp.CallToolResult, any, error) {
 		if !hasScope(req, submitNewspaperVacanciesScope) {
 			return nil, nil, errMissingUploadScope
 		}
-
-		if clientSupportsElicitation(req) {
-			ready, err := askYesNo(ctx, req.Session, startUploadQuestion, "Ready to proceed?")
-			if err != nil {
-				return nil, nil, fmt.Errorf("could not get the user's answer, nothing was started: %w", err)
-			}
-			if !ready {
-				return nil, startNewspaperUploadOutput{
-					Status:  "cancelled",
-					Message: "The user chose No. Nothing was started.",
-				}, nil
-			}
-		} else if !in.UserConfirmed {
-			return nil, nil, fmt.Errorf("this client cannot show a question form. Ask the user: %q with the options Yes and No. %s "+
-				"Then call this tool again with user_confirmed=true only after their explicit yes", startUploadQuestion, askFallbackHint)
-		}
-
-		run, err := svcs.CrawlerRuns.CreateCrawlerRun(ctx)
+		out, err := startUpload(ctx, req.Session, clientSupportsElicitation(req), svcs, in)
 		if err != nil {
-			return nil, nil, toolError("start_newspaper_upload", err)
+			return nil, nil, toolErrorUnlessUser("start_newspaper_upload", err)
 		}
-		return nil, startNewspaperUploadOutput{
-			Status:          "started",
-			CrawlerRunID:    run.ID,
-			MaxJobsPerImage: maxJobsPerSubmit,
-			Message: "Upload session started. Ask the user to upload the first image. Read its ads in batches of at most 10, " +
-				"call select_manual_source once for the session, then call submit_newspaper_vacancies with this crawler_run_id " +
-				"for each batch, one batch per call. " + showBatchReminder,
-		}, nil
-	})
-
-	mcp.AddTool(server, &mcp.Tool{
-		Name: "select_manual_source",
-		Description: "Let the user choose which manual source (newspaper) an uploaded newspaper image came from. " +
-			"Call this once per upload session, after start_newspaper_upload and after extracting the jobs of the first image. " +
-			"It shows the user a select box of the active " +
-			"manual sources; pass the returned 'source' to submit_newspaper_vacancies. If the client cannot show " +
-			"a select box, the result has status 'choose_in_chat' and a list of sources: ask the user to pick one (" + askFallbackHint + ") " +
-			"of exactly those names. The user may only choose a listed source - never invent or guess one. " +
-			"Status 'cancelled' means the user closed the select box without choosing: stop and relay the " +
-			"'message'. If no source matches, relay the 'message' to the user. If it fails with a " +
-			"missing-scope error, the user may not upload newspaper vacancies: stop and tell them.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
-		// Checked first so a user who may not upload is stopped here, before
-		// the source picker, not at the submit step after all the work.
-		if !hasScope(req, submitNewspaperVacanciesScope) {
-			return nil, nil, errMissingUploadScope
-		}
-
-		active := true
-		sources, err := svcs.Sources.ListSources(ctx, string(models.SourceTypeManual), &active)
-		if err != nil {
-			return nil, nil, toolError("select_manual_source", err)
-		}
-		if len(sources) == 0 {
-			return nil, selectManualSourceOutput{
-				Status:  "no_sources",
-				Message: "There are no active manual sources. Add a source from the dashboard and then try again.",
-			}, nil
-		}
-
-		names := make([]string, len(sources))
-		list := make([]manualSourceOutput, len(sources))
-		for i, s := range sources {
-			names[i] = s.Name
-			list[i] = manualSourceOutput{ID: s.ID, Name: s.Name}
-		}
-
-		// Show a real select box when the client supports elicitation.
-		if clientSupportsElicitation(req) {
-			switch status, chosen := askForSource(ctx, req.Session, names); status {
-			case sourceSelected:
-				return nil, selectManualSourceOutput{Status: "selected", Source: chosen, Message: "Source selected. " + showBatchReminder}, nil
-			case sourceCancelled:
-				return nil, selectManualSourceOutput{
-					Status:  "cancelled",
-					Message: "The user did not select a source. " + noMatchingSourceMessage,
-				}, nil
-			}
-			// Elicitation failed, or the user accepted without a valid choice:
-			// fall through to the chat list.
-		}
-
-		return nil, selectManualSourceOutput{
-			Status:  "choose_in_chat",
-			Sources: list,
-			Message: "Ask the user to pick one of these sources. " + askFallbackHint + " " + noMatchingSourceMessage,
-		}, nil
+		return nil, out, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -814,9 +850,8 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"This tool does not read images itself - before calling it, read the uploaded newspaper image yourself and " +
 			"extract each job's employer, role, location, and description.\n\n" +
 			"Workflow: an image usually has more than 10 ads, so work through it in batches of at most 10: (1) extract the " +
-			"next batch of jobs, (2) on the first batch of the session call select_manual_source so the user chooses the " +
-			"newspaper as the source, (3) show the batch and the chosen source in the chat as a readable list or table, " +
-			"(4) call this tool with the session's crawler_run_id, one batch per call, then repeat for the next batch until " +
+			"next batch of jobs, (2) show the batch and the session's source in the chat as a readable list or table, " +
+			"(3) call this tool with the session's crawler_run_id, one batch per call, then repeat for the next batch until " +
 			"every ad on the image has been submitted. Set more_jobs_from_this_image=true on every batch except the last one " +
 			"of the image, so the user is only asked Continue or Finish once per image. It shows the user a Yes / No / Edit form and saves only on Yes. At most " +
 			"10 jobs are processed per call: extra jobs are dropped and the result has a 'warning' and 'ignored_count' - " +
@@ -844,7 +879,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"If it fails because the session has ended, tell the user the session ended and start a new one.\n\n" +
 			"If the client cannot show the form, this tool says so: then show the batch in the chat, ask the user " +
 			"Yes / No / Edit (" + askFallbackHint + ") and call it again with user_confirmed=true only after their explicit yes.\n\n" +
-			"IMPORTANT: never invent a source name - it must be one returned by select_manual_source.",
+			"IMPORTANT: never invent a source name - use the source returned by start_newspaper_upload.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in submitNewspaperVacanciesInput) (*mcp.CallToolResult, any, error) {
 		// Checked first so the user is never asked to confirm a submission
 		// that cannot be processed.
