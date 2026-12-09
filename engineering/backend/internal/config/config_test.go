@@ -89,8 +89,8 @@ func TestLoadConfig_SessionIdleWindow(t *testing.T) {
 		{"not a number uses the default", "soon", 3 * time.Hour},
 		{"zero uses the default", "0", 3 * time.Hour},
 		{"negative uses the default", "-5", 3 * time.Hour},
-		{"the largest representable number of minutes is accepted", strconv.FormatInt(maxDurationMinutes, 10), time.Duration(maxDurationMinutes) * time.Minute},
-		{"one more than that uses the default", strconv.FormatInt(maxDurationMinutes+1, 10), 3 * time.Hour},
+		{"exactly 2 days is accepted", "2880", 48 * time.Hour},
+		{"one minute over 2 days uses the default", "2881", 3 * time.Hour},
 		{"a value that would wrap to about 26 seconds uses the default", "307445735", 3 * time.Hour},
 		{"a number too big for an integer uses the default", "99999999999999999999", 3 * time.Hour},
 	}

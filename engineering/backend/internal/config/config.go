@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -173,15 +172,11 @@ func envIntOrDefault(key string, def int) int {
 	return n
 }
 
-// maxDurationMinutes is the largest number of minutes a time.Duration can hold.
-// A larger count wraps around when multiplied by time.Minute, and can come out
-// as a small positive duration.
-const maxDurationMinutes = math.MaxInt64 / int64(time.Minute)
+const maxDurationMinutes = 2 * 24 * 60
 
 // envMinutesOrDefault reads a number of minutes from an env var and returns it
 // as a duration. An unset, non-numeric, zero, negative or too large value falls
-// back to defMinutes: the range is checked before multiplying, so an
-// out-of-range value can never wrap into a small duration.
+// back to defMinutes: a value above maxDurationMinutes (2 days) is rejected.
 func envMinutesOrDefault(key string, defMinutes int64) time.Duration {
 	minutes := defMinutes
 	if val := os.Getenv(key); val != "" {
