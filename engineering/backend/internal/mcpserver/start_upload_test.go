@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gorm.io/gorm"
 
@@ -34,24 +35,35 @@ func seedManualSource(t *testing.T, db *gorm.DB, name string, sourceType models.
 	return src.ID
 }
 
-// seedRunWithJob creates a run with the given status and start time and, if
-// sourceID is not nil, one job of that source saved in it.
-func seedRunWithJob(t *testing.T, db *gorm.DB, status string, startedAt time.Time, sourceID *uint) uint {
+func sourceByName(t *testing.T, db *gorm.DB, name string) models.Source {
 	t.Helper()
-	run := models.CrawlerRun{Status: status, StartedAt: &startedAt}
-	if err := db.Create(&run).Error; err != nil {
-		t.Fatalf("create run: %v", err)
+	var src models.Source
+	if err := db.Where("name = ?", name).First(&src).Error; err != nil {
+		t.Fatalf("source %q: %v", name, err)
 	}
-	if sourceID != nil {
-		job := models.JobPost{
-			JobRole: "Driver", WorkMode: models.WorkModeOnsite, NoOfVacancies: 1,
-			MetaData: models.JobMetaData{SourceID: sourceID, CrawlerRunID: &run.ID, PostedAt: time.Now()},
-		}
-		if err := db.Create(&job).Error; err != nil {
-			t.Fatalf("create job: %v", err)
-		}
+	return src
+}
+
+// seedJobInRun saves one open job of the source, stamped with the run.
+func seedJobInRun(t *testing.T, db *gorm.DB, sourceID, runID uint) uint {
+	t.Helper()
+	job := models.JobPost{
+		JobRole: "Driver", WorkMode: models.WorkModeOnsite, NoOfVacancies: 1,
+		MetaData: models.JobMetaData{SourceID: &sourceID, CrawlerRunID: &runID, PostedAt: time.Now()},
 	}
-	return run.ID
+	if err := db.Create(&job).Error; err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	return job.ID
+}
+
+func jobEnded(t *testing.T, db *gorm.DB, jobID uint) bool {
+	t.Helper()
+	var meta models.JobMetaData
+	if err := db.Where("job_post_id = ?", jobID).First(&meta).Error; err != nil {
+		t.Fatalf("load job %d: %v", jobID, err)
+	}
+	return meta.EndDate != nil
 }
 
 func runCount(t *testing.T, db *gorm.DB) int64 {
@@ -63,29 +75,48 @@ func runCount(t *testing.T, db *gorm.DB) int64 {
 	return n
 }
 
-func runStatus(t *testing.T, db *gorm.DB, id uint) string {
+func loadRun(t *testing.T, db *gorm.DB, id uint) models.CrawlerRun {
 	t.Helper()
 	var run models.CrawlerRun
 	if err := db.First(&run, id).Error; err != nil {
 		t.Fatalf("load run %d: %v", id, err)
 	}
-	return run.Status
+	return run
 }
 
-// startViaClient runs startUpload with the default window; see startViaClientWindow.
-func startViaClient(t *testing.T, svcs *service.Services, canAsk bool, in startNewspaperUploadInput, forms ...*mcp.ElicitResult) (startNewspaperUploadOutput, error) {
+func setLastActivity(t *testing.T, db *gorm.DB, id uint, ago time.Duration) {
 	t.Helper()
-	return startViaClientWindow(t, svcs, canAsk, in, defaultActiveSessionWindow, forms...)
+	at := time.Now().Add(-ago)
+	if err := db.Model(&models.CrawlerRun{}).Where("id = ?", id).Update("last_activity_at", &at).Error; err != nil {
+		t.Fatalf("set last activity: %v", err)
+	}
+}
+
+// startSession starts a session for the user directly, without any form.
+func startSession(t *testing.T, svcs *service.Services, sourceID uint, user string) models.CrawlerRun {
+	t.Helper()
+	run, _, err := svcs.CrawlerRuns.CreateManualUploadSession(context.Background(), sourceID, user, defaultSessionIdleWindow)
+	if err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	return run
+}
+
+// startViaClient runs startUpload as the user with the default idle window; see
+// startViaClientWindow.
+func startViaClient(t *testing.T, svcs *service.Services, canAsk bool, in startNewspaperUploadInput, user string, forms ...*mcp.ElicitResult) (startNewspaperUploadOutput, error) {
+	t.Helper()
+	return startViaClientWindow(t, svcs, canAsk, in, user, defaultSessionIdleWindow, forms...)
 }
 
 // startViaClientWindow runs startUpload on an in-memory server whose client
 // answers the forms with the given results, and returns the output.
-func startViaClientWindow(t *testing.T, svcs *service.Services, canAsk bool, in startNewspaperUploadInput, window time.Duration, forms ...*mcp.ElicitResult) (startNewspaperUploadOutput, error) {
+func startViaClientWindow(t *testing.T, svcs *service.Services, canAsk bool, in startNewspaperUploadInput, user string, idle time.Duration, forms ...*mcp.ElicitResult) (startNewspaperUploadOutput, error) {
 	t.Helper()
 	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "probe"},
 		func(ctx context.Context, req *mcp.CallToolRequest, _ emptyInput) (*mcp.CallToolResult, any, error) {
-			out, err := startUpload(ctx, req.Session, canAsk, svcs, in, window)
+			out, err := startUpload(ctx, req.Session, canAsk, svcs, in, user, idle)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -119,70 +150,127 @@ func (e *toolResultError) Error() string {
 	return b.String()
 }
 
-func TestStartUpload_BlocksSecondSessionForSameSource(t *testing.T) {
-	svcs, db := startTestServices(t)
-	dailyNews := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
-	existing := seedRunWithJob(t, db, "RUNNING", time.Now().Add(-45*time.Minute), &dailyNews)
-	before := runCount(t, db)
+func confirmedStart(source string) startNewspaperUploadInput {
+	return startNewspaperUploadInput{Source: source, UserConfirmed: true}
+}
 
-	out, err := startViaClient(t, svcs, false, startNewspaperUploadInput{Source: "Daily News", UserConfirmed: true})
+func TestStartUpload_StartsAnOwnedSession(t *testing.T) {
+	svcs, db := startTestServices(t)
+	src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+
+	out, err := startViaClient(t, svcs, false, confirmedStart("Daily News"), "alice")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if out.Status != startSourceBusy {
-		t.Fatalf("status = %q, want %q", out.Status, startSourceBusy)
+	if out.Status != startStarted || out.CrawlerRunID == 0 || out.Source != "Daily News" {
+		t.Fatalf("got %+v, want a started session for Daily News", out)
 	}
-	if out.CrawlerRunID != 0 {
-		t.Errorf("a run id %d was returned for a blocked start", out.CrawlerRunID)
+	run := loadRun(t, db, out.CrawlerRunID)
+	if run.Status != "RUNNING" || run.Kind != models.CrawlerRunKindManualUpload || run.SourceID == nil || *run.SourceID != src || run.CreatedBy != "alice" {
+		t.Errorf("run = %+v, want a RUNNING upload session for the source owned by alice", run)
+	}
+}
+
+func TestStartUpload_OtherUsersSessionBlocks(t *testing.T) {
+	svcs, db := startTestServices(t)
+	src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+	existing := startSession(t, svcs, src, "alice")
+	setLastActivity(t, db, existing.ID, 45*time.Minute)
+	before := runCount(t, db)
+
+	out, err := startViaClient(t, svcs, false, confirmedStart("Daily News"), "bob")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Status != startSourceBusy || out.CrawlerRunID != 0 {
+		t.Fatalf("got %+v, want source_busy with no run", out)
 	}
 	if !strings.Contains(out.Message, "45 minutes ago") {
-		t.Errorf("message does not say how long ago the other session started: %q", out.Message)
+		t.Errorf("message does not say when the session was last used: %q", out.Message)
+	}
+	if strings.Contains(out.Message, "alice") {
+		t.Errorf("message names the other user: %q", out.Message)
 	}
 	if got := runCount(t, db); got != before {
 		t.Errorf("a run was created (%d runs, was %d)", got, before)
 	}
-	if got := runStatus(t, db, existing); got != "RUNNING" {
-		t.Errorf("the other session was ended: its status is %q, want RUNNING", got)
+	if got := loadRun(t, db, existing.ID); got.Status != "RUNNING" {
+		t.Errorf("the other session was ended: %q", got.Status)
 	}
 }
 
-func TestStartUpload_Allowed(t *testing.T) {
-	older := time.Now().Add(-4 * time.Hour) // outside the 3-hour window
+func TestStartUpload_SameUserResumes(t *testing.T) {
+	svcs, db := startTestServices(t)
+	src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+	existing := startSession(t, svcs, src, "alice")
+	before := runCount(t, db)
 
+	out, err := startViaClient(t, svcs, false, confirmedStart("Daily News"), "alice")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Status != startResumed || out.CrawlerRunID != existing.ID {
+		t.Fatalf("got %+v, want session %d resumed", out, existing.ID)
+	}
+	if got := runCount(t, db); got != before {
+		t.Errorf("resuming created a run (%d runs, was %d)", got, before)
+	}
+}
+
+func TestStartUpload_DoesNotEndOtherRuns(t *testing.T) {
+	svcs, db := startTestServices(t)
+	seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+	other := seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
+	otherSession := startSession(t, svcs, other, "bob")
+	crawler, err := svcs.CrawlerRuns.CreateCrawlerRun(context.Background())
+	if err != nil {
+		t.Fatalf("crawler run: %v", err)
+	}
+
+	out, err := startViaClient(t, svcs, false, confirmedStart("Daily News"), "alice")
+	if err != nil || out.Status != startStarted {
+		t.Fatalf("got %+v, err %v; want a started session", out, err)
+	}
+
+	if got := loadRun(t, db, otherSession.ID); got.Status != "RUNNING" {
+		t.Errorf("another source's session was ended: %q", got.Status)
+	}
+	if got := loadRun(t, db, crawler.ID); got.Status != "RUNNING" {
+		t.Errorf("a web crawler run was ended: %q", got.Status)
+	}
+}
+
+func TestStartUpload_IdleWindow(t *testing.T) {
 	tests := []struct {
-		name  string
-		setup func(t *testing.T, db *gorm.DB, dailyNews, lankadeepa uint)
+		name       string
+		idle       time.Duration
+		wantStatus string
 	}{
-		{"no other session", func(t *testing.T, db *gorm.DB, dn, ld uint) {}},
-		{"another source is being uploaded", func(t *testing.T, db *gorm.DB, dn, ld uint) {
-			seedRunWithJob(t, db, "RUNNING", time.Now().Add(-10*time.Minute), &ld)
-		}},
-		{"the other session started over three hours ago", func(t *testing.T, db *gorm.DB, dn, ld uint) {
-			seedRunWithJob(t, db, "RUNNING", older, &dn)
-		}},
-		{"the other session already finished", func(t *testing.T, db *gorm.DB, dn, ld uint) {
-			seedRunWithJob(t, db, "COMPLETED", time.Now().Add(-10*time.Minute), &dn)
-		}},
-		{"the other session has saved nothing yet", func(t *testing.T, db *gorm.DB, dn, ld uint) {
-			seedRunWithJob(t, db, "RUNNING", time.Now().Add(-10*time.Minute), nil)
-		}},
+		{"idle window longer than the session's idle time: blocked", 3 * time.Hour, startSourceBusy},
+		{"idle window shorter than the session's idle time: replaced", time.Hour, startStarted},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svcs, db := startTestServices(t)
-			dn := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
-			ld := seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
-			tt.setup(t, db, dn, ld)
+			src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+			old := startSession(t, svcs, src, "alice")
+			setLastActivity(t, db, old.ID, 90*time.Minute)
+			job := seedJobInRun(t, db, src, old.ID)
 
-			out, err := startViaClient(t, svcs, false, startNewspaperUploadInput{Source: "Daily News", UserConfirmed: true})
+			out, err := startViaClientWindow(t, svcs, false, confirmedStart("Daily News"), "bob", tt.idle)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if out.Status != startStarted || out.CrawlerRunID == 0 || out.Source != "Daily News" {
-				t.Fatalf("got %+v, want a started session for Daily News", out)
+			if out.Status != tt.wantStatus {
+				t.Fatalf("status = %q, want %q", out.Status, tt.wantStatus)
 			}
-			if got := runStatus(t, db, out.CrawlerRunID); got != "RUNNING" {
-				t.Errorf("new run status = %q, want RUNNING", got)
+			if tt.wantStatus == startStarted {
+				if got := loadRun(t, db, old.ID); got.Status != "FAILED" {
+					t.Errorf("the idle session is %q, want FAILED", got.Status)
+				}
+				if jobEnded(t, db, job) {
+					t.Error("replacing the idle session closed one of its vacancies")
+				}
 			}
 		})
 	}
@@ -193,13 +281,13 @@ func TestStartUpload_QuestionNotAnswered(t *testing.T) {
 	seedManualSource(t, db, "Daily News", models.SourceTypeManual)
 
 	// A client without forms must say yes explicitly.
-	_, err := startViaClient(t, svcs, false, startNewspaperUploadInput{Source: "Daily News"})
+	_, err := startViaClient(t, svcs, false, startNewspaperUploadInput{Source: "Daily News"}, "alice")
 	if err == nil || !strings.Contains(err.Error(), "user_confirmed=true") {
 		t.Errorf("want an error telling the model to ask and pass user_confirmed, got %v", err)
 	}
 
 	// Answering No on the form starts nothing.
-	out, err := startViaClient(t, svcs, true, startNewspaperUploadInput{Source: "Daily News"}, accept(map[string]any{"decision": "No"}))
+	out, err := startViaClient(t, svcs, true, startNewspaperUploadInput{Source: "Daily News"}, "alice", accept(map[string]any{"decision": "No"}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -218,7 +306,7 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 		seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
 		seedManualSource(t, db, "Rooster", models.SourceTypeAuto) // not offered
 
-		out, err := startViaClient(t, svcs, false, startNewspaperUploadInput{UserConfirmed: true})
+		out, err := startViaClient(t, svcs, false, startNewspaperUploadInput{UserConfirmed: true}, "alice")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -238,7 +326,7 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 		seedManualSource(t, db, "Daily News", models.SourceTypeManual)
 		seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
 
-		out, err := startViaClient(t, svcs, true, startNewspaperUploadInput{},
+		out, err := startViaClient(t, svcs, true, startNewspaperUploadInput{}, "alice",
 			accept(map[string]any{"decision": "Yes"}), accept(map[string]any{"source": "Lankadeepa"}))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -252,7 +340,7 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 		svcs, db := startTestServices(t)
 		seedManualSource(t, db, "Daily News", models.SourceTypeManual)
 
-		out, err := startViaClient(t, svcs, true, startNewspaperUploadInput{},
+		out, err := startViaClient(t, svcs, true, startNewspaperUploadInput{}, "alice",
 			accept(map[string]any{"decision": "Yes"}), &mcp.ElicitResult{Action: "cancel"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -267,7 +355,7 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 
 	t.Run("no manual sources", func(t *testing.T) {
 		svcs, _ := startTestServices(t)
-		out, err := startViaClient(t, svcs, false, startNewspaperUploadInput{UserConfirmed: true})
+		out, err := startViaClient(t, svcs, false, startNewspaperUploadInput{UserConfirmed: true}, "alice")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -280,8 +368,7 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 		svcs, db := startTestServices(t)
 		seedManualSource(t, db, "Rooster", models.SourceTypeAuto)
 		for _, name := range []string{"Nope", "Rooster"} {
-			_, err := startViaClient(t, svcs, false, startNewspaperUploadInput{Source: name, UserConfirmed: true})
-			if err == nil {
+			if _, err := startViaClient(t, svcs, false, confirmedStart(name), "alice"); err == nil {
 				t.Errorf("source %q was accepted", name)
 			}
 		}
@@ -291,54 +378,204 @@ func TestStartUpload_ChoosingTheSource(t *testing.T) {
 	})
 }
 
-// TestStartUpload_WindowIsConfigurable checks that the window passed in decides
-// whether an earlier session still blocks: the same 90-minute-old session blocks
-// with a 3-hour window and does not with a 1-hour window.
-func TestStartUpload_WindowIsConfigurable(t *testing.T) {
+func TestCallerID(t *testing.T) {
+	withUser := func(id string) *mcp.CallToolRequest {
+		return &mcp.CallToolRequest{Extra: &mcp.RequestExtra{TokenInfo: &mcpauth.TokenInfo{UserID: id}}}
+	}
+	if got, err := callerID(withUser("alice")); err != nil || got != "alice" {
+		t.Errorf("callerID = %q, %v; want alice", got, err)
+	}
+	for name, req := range map[string]*mcp.CallToolRequest{
+		"nil request":   nil,
+		"no extra":      {},
+		"no token info": {Extra: &mcp.RequestExtra{}},
+		"empty user id": withUser(""),
+	} {
+		if _, err := callerID(req); err == nil {
+			t.Errorf("%s: want an error, got none", name)
+		}
+	}
+}
+
+func TestValidateSession(t *testing.T) {
+	svcs, db := startTestServices(t)
+	dailyNews := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+	seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
+	session := startSession(t, svcs, dailyNews, "alice")
+	crawler, err := svcs.CrawlerRuns.CreateCrawlerRun(context.Background())
+	if err != nil {
+		t.Fatalf("crawler run: %v", err)
+	}
+	finished := startSession(t, svcs, seedManualSource(t, db, "Sunday Times", models.SourceTypeManual), "alice")
+	if err := svcs.CrawlerRuns.CompleteCrawlerRun(context.Background(), finished.ID, "COMPLETED"); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+
 	tests := []struct {
-		name       string
-		window     time.Duration
-		wantStatus string
+		name    string
+		runID   uint
+		source  string
+		user    string
+		wantErr string // "" means valid
 	}{
-		{"window longer than the session's age: blocked", 3 * time.Hour, startSourceBusy},
-		{"window shorter than the session's age: allowed", time.Hour, startStarted},
+		{"the owner, the right source", session.ID, "Daily News", "alice", ""},
+		{"another user", session.ID, "Daily News", "bob", "belongs to another user"},
+		{"another source", session.ID, "Lankadeepa", "alice", "different source"},
+		{"a web crawler run id", crawler.ID, "Daily News", "alice", "not an upload session"},
+		{"an unknown run", 9999, "Daily News", "alice", "does not exist"},
+		{"no run id", 0, "Daily News", "alice", "crawler_run_id is required"},
+		{"a finished session is still valid here", finished.ID, "Sunday Times", "alice", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svcs, db := startTestServices(t)
-			src := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
-			seedRunWithJob(t, db, "RUNNING", time.Now().Add(-90*time.Minute), &src)
-
-			out, err := startViaClientWindow(t, svcs, false, startNewspaperUploadInput{Source: "Daily News", UserConfirmed: true}, tt.window)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if out.Status != tt.wantStatus {
-				t.Errorf("status = %q, want %q", out.Status, tt.wantStatus)
+			source := sourceByName(t, db, tt.source)
+			_, err := validateSession(context.Background(), svcs, tt.runID, source, tt.user)
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Errorf("error = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
 	}
 }
 
-func TestWithActiveSessionWindow(t *testing.T) {
+func TestEnsureRunning(t *testing.T) {
+	if err := ensureRunning(models.CrawlerRun{ID: 5, Status: "RUNNING"}); err != nil {
+		t.Errorf("running session refused: %v", err)
+	}
+	for _, status := range []string{"FAILED", "COMPLETED"} {
+		err := ensureRunning(models.CrawlerRun{ID: 5, Status: status})
+		if err == nil {
+			t.Errorf("%s session accepted", status)
+			continue
+		}
+		for _, want := range []string{"upload session 5 has ended", "ALL earlier batches", "only jobs submitted in the new session stay open"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not contain %q", err, want)
+			}
+		}
+	}
+}
+
+func TestFinishSession(t *testing.T) {
+	budget := newDrainBudget(context.Background(), drainWorkBudget)
+
+	t.Run("closes only this source's jobs that the session did not contain", func(t *testing.T) {
+		svcs, db := startTestServices(t)
+		dn := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+		ld := seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
+		rooster := seedManualSource(t, db, "Rooster", models.SourceTypeAuto)
+		old := startSession(t, svcs, dn, "alice")
+		if err := svcs.CrawlerRuns.CompleteCrawlerRun(context.Background(), old.ID, "COMPLETED"); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+		session := startSession(t, svcs, dn, "alice")
+
+		staleSameSource := seedJobInRun(t, db, dn, old.ID)
+		inSession := seedJobInRun(t, db, dn, session.ID)
+		otherSource := seedJobInRun(t, db, ld, old.ID)
+		crawlerJob := seedJobInRun(t, db, rooster, old.ID)
+
+		out, err := finishSession(context.Background(), budget, svcs, session.ID, sourceByName(t, db, "Daily News"), "alice")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if out.ReconciledStaleJobs != 1 || out.ReconcileNote != "" {
+			t.Errorf("out = %+v, want 1 job closed and no note", out)
+		}
+		if !jobEnded(t, db, staleSameSource) {
+			t.Error("the stale job of this source was not closed")
+		}
+		for name, id := range map[string]uint{"a job in the session": inSession, "another source's job": otherSource, "a crawler source's job": crawlerJob} {
+			if jobEnded(t, db, id) {
+				t.Errorf("%s was closed", name)
+			}
+		}
+		if got := loadRun(t, db, session.ID); got.Status != "COMPLETED" || got.FinishedAt == nil {
+			t.Errorf("session = %q (finished %v), want COMPLETED", got.Status, got.FinishedAt)
+		}
+
+		again, err := finishSession(context.Background(), budget, svcs, session.ID, sourceByName(t, db, "Daily News"), "alice")
+		if err != nil || !strings.Contains(again.Message, "already finished") {
+			t.Errorf("finishing twice: %+v, %v; want it reported as already finished", again, err)
+		}
+	})
+
+	t.Run("refuses the wrong user, source or kind and closes nothing", func(t *testing.T) {
+		svcs, db := startTestServices(t)
+		dn := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+		seedManualSource(t, db, "Lankadeepa", models.SourceTypeManual)
+		old := startSession(t, svcs, dn, "alice")
+		if err := svcs.CrawlerRuns.CompleteCrawlerRun(context.Background(), old.ID, "COMPLETED"); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+		session := startSession(t, svcs, dn, "alice")
+		stale := seedJobInRun(t, db, dn, old.ID)
+		crawler, _ := svcs.CrawlerRuns.CreateCrawlerRun(context.Background())
+
+		tests := []struct {
+			name   string
+			runID  uint
+			source string
+			user   string
+		}{
+			{"another user", session.ID, "Daily News", "bob"},
+			{"another source", session.ID, "Lankadeepa", "alice"},
+			{"a web crawler run", crawler.ID, "Daily News", "alice"},
+		}
+		for _, tt := range tests {
+			if _, err := finishSession(context.Background(), budget, svcs, tt.runID, sourceByName(t, db, tt.source), tt.user); err == nil {
+				t.Errorf("%s: finish was accepted", tt.name)
+			}
+		}
+		if jobEnded(t, db, stale) {
+			t.Error("a refused finish closed a vacancy")
+		}
+		if got := loadRun(t, db, session.ID); got.Status != "RUNNING" {
+			t.Errorf("a refused finish ended the session: %q", got.Status)
+		}
+	})
+
+	t.Run("an ended session cannot be finished and closes nothing", func(t *testing.T) {
+		svcs, db := startTestServices(t)
+		dn := seedManualSource(t, db, "Daily News", models.SourceTypeManual)
+		first := startSession(t, svcs, dn, "alice")
+		stale := seedJobInRun(t, db, dn, first.ID)
+		setLastActivity(t, db, first.ID, 4*time.Hour)
+		if _, _, err := svcs.CrawlerRuns.CreateManualUploadSession(context.Background(), dn, "bob", defaultSessionIdleWindow); err != nil {
+			t.Fatalf("bob replaces the idle session: %v", err)
+		}
+
+		_, err := finishSession(context.Background(), budget, svcs, first.ID, sourceByName(t, db, "Daily News"), "alice")
+		if err == nil || !strings.Contains(err.Error(), "has ended") {
+			t.Fatalf("error = %v, want the session-ended error", err)
+		}
+		if jobEnded(t, db, stale) {
+			t.Error("finishing an ended session closed a vacancy")
+		}
+	})
+}
+
+func TestWithSessionIdleWindow(t *testing.T) {
 	tests := []struct {
 		name string
 		opts []Option
 		want time.Duration
 	}{
-		{"default when no option is given", nil, defaultActiveSessionWindow},
-		{"the option sets the window", []Option{WithActiveSessionWindow(90 * time.Minute)}, 90 * time.Minute},
-		{"zero keeps the default", []Option{WithActiveSessionWindow(0)}, defaultActiveSessionWindow},
-		{"negative keeps the default", []Option{WithActiveSessionWindow(-time.Hour)}, defaultActiveSessionWindow},
+		{"default when no option is given", nil, defaultSessionIdleWindow},
+		{"the option sets the window", []Option{WithSessionIdleWindow(90 * time.Minute)}, 90 * time.Minute},
+		{"zero keeps the default", []Option{WithSessionIdleWindow(0)}, defaultSessionIdleWindow},
+		{"negative keeps the default", []Option{WithSessionIdleWindow(-time.Hour)}, defaultSessionIdleWindow},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := options{activeSessionWindow: defaultActiveSessionWindow}
+			cfg := options{sessionIdleWindow: defaultSessionIdleWindow}
 			for _, opt := range tt.opts {
 				opt(&cfg)
 			}
-			if cfg.activeSessionWindow != tt.want {
-				t.Errorf("window = %v, want %v", cfg.activeSessionWindow, tt.want)
+			if cfg.sessionIdleWindow != tt.want {
+				t.Errorf("window = %v, want %v", cfg.sessionIdleWindow, tt.want)
 			}
 		})
 	}

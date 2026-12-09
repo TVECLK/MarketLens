@@ -211,7 +211,7 @@ func TestCheckDuplicate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GenerateMinHashAndLSH(incoming) error: %v", err)
 			}
-			isDuplicate, matchedID, err := ingestion.CheckDuplicate(context.Background(), svcs.JobPosts, newLSH, newSig, tt.incoming.Location, 0.65)
+			isDuplicate, matchedID, _, err := ingestion.CheckDuplicate(context.Background(), svcs.JobPosts, newLSH, newSig, tt.incoming.Location, 0.65)
 			if err != nil {
 				t.Fatalf("CheckDuplicate() error: %v", err)
 			}

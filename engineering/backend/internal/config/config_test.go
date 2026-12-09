@@ -78,7 +78,7 @@ func TestMCPConfigValidate(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_ActiveSessionWindow(t *testing.T) {
+func TestLoadConfig_SessionIdleWindow(t *testing.T) {
 	tests := []struct {
 		name  string
 		value string // "" leaves the variable unset
@@ -92,9 +92,9 @@ func TestLoadConfig_ActiveSessionWindow(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("MCP_ACTIVE_SESSION_WINDOW_MINUTES", tt.value)
-			if got := LoadConfig().MCP.ActiveSessionWindow; got != tt.want {
-				t.Errorf("ActiveSessionWindow = %v, want %v", got, tt.want)
+			t.Setenv("MCP_SESSION_IDLE_MINUTES", tt.value)
+			if got := LoadConfig().MCP.SessionIdleWindow; got != tt.want {
+				t.Errorf("SessionIdleWindow = %v, want %v", got, tt.want)
 			}
 		})
 	}

@@ -184,7 +184,9 @@ func FromPQArray(arr pq.Int64Array) []uint32 {
 
 // CheckDuplicate looks up candidate jobs sharing any of the given LSH
 // bucket keys and returns whether the current signature is a near-
-// duplicate of one of them (isDuplicate, matchedJobID — 0 if none).
+// duplicate of one of them (isDuplicate, matchedJobID — 0 if none —
+// and the source of the matched job, nil if it has none). Matching is
+// across all sources.
 // A lookup failure is returned as an error rather than treated as "no
 // duplicate found" — silently continuing past it could let a transient
 // DB blip insert a genuine near-duplicate as a brand-new row.
@@ -195,7 +197,7 @@ func CheckDuplicate(
 	currentSig []uint32,
 	incomingLocation string,
 	jaccardThreshold float64,
-) (bool, uint, error) {
+) (bool, uint, *uint, error) {
 	bucketKeys := make([]string, len(lshIndexes))
 	for i, idx := range lshIndexes {
 		bucketKeys[i] = idx.BucketKey
@@ -203,7 +205,7 @@ func CheckDuplicate(
 
 	jobs, err := jobPosts.GetJobsByBucketKeys(ctx, bucketKeys)
 	if err != nil {
-		return false, 0, fmt.Errorf("duplicate lookup: %w", err)
+		return false, 0, nil, fmt.Errorf("duplicate lookup: %w", err)
 	}
 
 	incLoc := strings.ToLower(strings.TrimSpace(incomingLocation))
@@ -234,9 +236,9 @@ func CheckDuplicate(
 
 		if jaccardValue >= jaccardThreshold {
 			log.Printf("duplicate found: jaccard=%.2f matched_job_id=%d", jaccardValue, job.ID)
-			return true, job.ID, nil
+			return true, job.ID, job.MetaData.SourceID, nil
 		}
 	}
 
-	return false, 0, nil
+	return false, 0, nil, nil
 }

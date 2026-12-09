@@ -105,6 +105,10 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 	var failures []FailedJob
 	// A batch nearly always comes from one source, so look each name up once.
 	sourceChecks := make(map[string]*FailedJob)
+	// The sources found by those lookups, and the type of every other source a
+	// duplicate matched, so each is looked up once.
+	sources := make(map[string]models.Source)
+	sourceTypes := make(map[uint]models.SourceType)
 	// Likewise a batch nearly always carries one crawler_run_id.
 	runChecks := make(map[uint]*FailedJob)
 
@@ -163,9 +167,13 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 		// costs nothing and never touches existing jobs.
 		check, cached := sourceChecks[raw.Source]
 		if !cached {
-			check = s.checkSource(ctx, raw.Source)
+			var source models.Source
+			source, check = s.lookupSource(ctx, raw.Source)
 			if check == nil || check.StatusCode != http.StatusServiceUnavailable {
 				sourceChecks[raw.Source] = check
+				if check == nil {
+					sources[raw.Source] = source
+				}
 			}
 		}
 		if check != nil {
@@ -190,7 +198,7 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 
-		isDuplicate, matchedJobID, err := CheckDuplicate(ctx, s.jobPosts, lshIndexes, sig, raw.Location, s.jaccardThreshold)
+		isDuplicate, matchedJobID, matchedSourceID, err := CheckDuplicate(ctx, s.jobPosts, lshIndexes, sig, raw.Location, s.jaccardThreshold)
 		if err != nil {
 			failures = append(failures, FailedJob{
 				JobID:      raw.JobID,
@@ -200,6 +208,22 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 		if isDuplicate {
+			// The job is already stored, so nothing is saved. It is re-stamped with
+			// this run only if it belongs to this run's own source: another source's
+			// run must not take over a job, or that source's reconcile would close
+			// it while it is still live.
+			restamp, err := s.shouldRestamp(ctx, sources[raw.Source], matchedSourceID, sourceTypes)
+			if err != nil {
+				failures = append(failures, FailedJob{
+					JobID:      raw.JobID,
+					StatusCode: http.StatusServiceUnavailable,
+					Error:      fmt.Sprintf("looking up the matched job's source: %v", err),
+				})
+				continue
+			}
+			if !restamp {
+				continue
+			}
 			if err := s.jobPosts.UpdateDuplicateJob(ctx, matchedJobID, raw.CrawlerRunID); err != nil {
 				statusCode := http.StatusServiceUnavailable
 				if errors.Is(err, repositories.ErrPermanentSaveFailure) {
@@ -271,26 +295,53 @@ func (s *IngestionService) checkCrawlerRun(ctx context.Context, id uint) *Failed
 	return nil
 }
 
-// checkSource reports why jobs from the named source must be rejected, or
-// nil if the source is registered and active. JobID is left for the caller
-// to fill in. Unknown/disabled sources are 4xx so the crawler does not retry
-// them; a lookup failure is 503 so it does.
-func (s *IngestionService) checkSource(ctx context.Context, name string) *FailedJob {
+// lookupSource finds the named source, or reports why jobs from it must be
+// rejected (the *FailedJob is nil if the source is registered and active).
+// JobID is left for the caller to fill in. Unknown/disabled sources are 4xx so
+// the crawler does not retry them; a lookup failure is 503 so it does.
+func (s *IngestionService) lookupSource(ctx context.Context, name string) (models.Source, *FailedJob) {
 	if strings.TrimSpace(name) == "" {
-		return &FailedJob{StatusCode: http.StatusBadRequest, Error: "job has no source"}
+		return models.Source{}, &FailedJob{StatusCode: http.StatusBadRequest, Error: "job has no source"}
 	}
 
 	source, err := s.sources.GetSourceByName(ctx, name)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("source %q is not registered", name)}
+		return models.Source{}, &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("source %q is not registered", name)}
 	}
 	if err != nil {
-		return &FailedJob{StatusCode: http.StatusServiceUnavailable, Error: fmt.Sprintf("looking up source %q: %v", name, err)}
+		return models.Source{}, &FailedJob{StatusCode: http.StatusServiceUnavailable, Error: fmt.Sprintf("looking up source %q: %v", name, err)}
 	}
 	if !source.IsActive {
-		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("source %q is disabled", name)}
+		return models.Source{}, &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("source %q is disabled", name)}
 	}
-	return nil
+	return source, nil
+}
+
+// shouldRestamp decides whether a duplicate found in the incoming source's run
+// is stamped with that run. It is when the matched job belongs to the same
+// source (or has none), and when both sources are crawler sources, which keep
+// their existing behaviour. When it belongs to a different source and either
+// side is a manual (newspaper) source, it is left alone, so each source's
+// reconcile only ever sees stamps from its own runs. typeCache holds the types
+// of the sources already looked up in this batch.
+func (s *IngestionService) shouldRestamp(ctx context.Context, incoming models.Source, matchedSourceID *uint, typeCache map[uint]models.SourceType) (bool, error) {
+	if matchedSourceID == nil || *matchedSourceID == incoming.ID {
+		return true, nil
+	}
+	matchedType, known := typeCache[*matchedSourceID]
+	if !known {
+		matched, err := s.sources.GetSourceByID(ctx, *matchedSourceID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// The matched job's source is gone, so no reconcile will ever claim it.
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		matchedType = matched.Type
+		typeCache[*matchedSourceID] = matchedType
+	}
+	return incoming.Type != models.SourceTypeManual && matchedType != models.SourceTypeManual, nil
 }
 
 // extractedJob is the shape the LLM is asked to return, matching Schema.

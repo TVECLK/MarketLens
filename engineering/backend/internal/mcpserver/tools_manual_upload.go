@@ -58,15 +58,16 @@ const askFallbackHint = "Ask it with your client's tappable multiple-choice ques
 var startUploadQuestion = fmt.Sprintf("All job vacancies from this newspaper must be uploaded in a single session. "+
 	"They are submitted in batches of at most %d vacancies. Are you ready to proceed?", maxJobsPerSubmit)
 
-// defaultActiveSessionWindow is how long a running upload session that has saved
-// jobs keeps blocking another session for the same source. A session older than
-// this is treated as abandoned, since nothing else ever closes it. It can be
-// changed with WithActiveSessionWindow (MCP_ACTIVE_SESSION_WINDOW_MINUTES).
-const defaultActiveSessionWindow = 3 * time.Hour
+// defaultSessionIdleWindow is how long a running upload session can go without
+// saving a batch before another user may replace it. A session that is idle for
+// longer is treated as abandoned, since nothing else ever closes it. It can be
+// changed with WithSessionIdleWindow (MCP_SESSION_IDLE_MINUTES).
+const defaultSessionIdleWindow = 3 * time.Hour
 
 // Values of startNewspaperUploadOutput.Status.
 const (
 	startStarted      = "started"
+	startResumed      = "resumed"
 	startCancelled    = "cancelled"
 	startChooseSource = "choose_source"
 	startSourceBusy   = "source_busy"
@@ -79,7 +80,7 @@ type startNewspaperUploadInput struct {
 }
 
 type startNewspaperUploadOutput struct {
-	Status           string               `json:"status" jsonschema:"started, cancelled, choose_source, source_busy or no_sources"`
+	Status           string               `json:"status" jsonschema:"started, resumed, cancelled, choose_source, source_busy or no_sources"`
 	CrawlerRunID     uint                 `json:"crawler_run_id,omitempty" jsonschema:"the upload session id: pass it to every submit_newspaper_vacancies call and to finish_newspaper_upload"`
 	Source           string               `json:"source,omitempty" jsonschema:"the chosen source: use it for every submit and for finish"`
 	Sources          []manualSourceOutput `json:"sources,omitempty" jsonschema:"the sources the user can pick from, when status is choose_source"`
@@ -531,33 +532,62 @@ func toolErrorUnlessUser(publicMessage string, err error) error {
 	return toolError(publicMessage, err)
 }
 
-// checkSessionRun checks that crawlerRunID is a running upload session. The id
-// is the crawler run's id, so a run that does not exist, or that another run
-// started afterwards marked FAILED, ends the session.
-func checkSessionRun(ctx context.Context, svcs *service.Services, crawlerRunID uint) (status string, err error) {
-	if crawlerRunID == 0 {
-		return "", userErrorf("crawler_run_id is required - call start_newspaper_upload and use the crawler_run_id it returns")
+// callerID is the token subject of the user making the request. It owns the
+// upload sessions the user starts, and only that user may submit to or finish
+// them.
+func callerID(req *mcp.CallToolRequest) (string, error) {
+	if req != nil {
+		if extra := req.GetExtra(); extra != nil && extra.TokenInfo != nil && extra.TokenInfo.UserID != "" {
+			return extra.TokenInfo.UserID, nil
+		}
 	}
-	status, err = svcs.CrawlerRuns.GetCrawlerRunStatus(ctx, crawlerRunID)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", userErrorf("upload session %d does not exist - call start_newspaper_upload to start a new one", crawlerRunID)
-	}
-	if err != nil {
-		return "", err
-	}
-	return status, nil
+	return "", userErrorf("cannot tell who is calling: the access token has no user. Sign in again and retry")
 }
 
-// ensureRunningSession is checkSessionRun plus the requirement that the
-// session is still running.
-func ensureRunningSession(ctx context.Context, svcs *service.Services, crawlerRunID uint) error {
-	status, err := checkSessionRun(ctx, svcs, crawlerRunID)
-	if err != nil {
-		return err
+// validateSession loads the upload session and checks it belongs to this call:
+// it is a newspaper upload session (not a web crawler run), it is owned by the
+// caller, and it is for the source named in the call. Run ids are sequential,
+// so without these checks anyone could submit to or finish another user's
+// session, or finish a session against the wrong source and close that
+// source's vacancies. The session may be in any status; see ensureRunning.
+func validateSession(ctx context.Context, svcs *service.Services, crawlerRunID uint, source models.Source, userID string) (models.CrawlerRun, error) {
+	if crawlerRunID == 0 {
+		return models.CrawlerRun{}, userErrorf("crawler_run_id is required - call start_newspaper_upload and use the crawler_run_id it returns")
 	}
-	if status != runStatusRunning {
-		return userErrorf("upload session %d has ended (status %s), for example because another crawler run or upload session started - "+
-			"call start_newspaper_upload to start a new one; batches already saved stay saved", crawlerRunID, status)
+	run, err := svcs.CrawlerRuns.GetUploadSession(ctx, crawlerRunID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.CrawlerRun{}, userErrorf("upload session %d does not exist - call start_newspaper_upload to start a new one", crawlerRunID)
+	}
+	if err != nil {
+		return models.CrawlerRun{}, err
+	}
+	if run.Kind != models.CrawlerRunKindManualUpload {
+		return models.CrawlerRun{}, userErrorf("%d is not an upload session - use the crawler_run_id returned by start_newspaper_upload", crawlerRunID)
+	}
+	if run.CreatedBy != userID {
+		return models.CrawlerRun{}, userErrorf("upload session %d belongs to another user", crawlerRunID)
+	}
+	if run.SourceID == nil || *run.SourceID != source.ID {
+		return models.CrawlerRun{}, userErrorf("upload session %d is for a different source than %q - use the source returned by start_newspaper_upload", crawlerRunID, source.Name)
+	}
+	return run, nil
+}
+
+// sessionEndedError is the error for a session that is no longer running. A new
+// session does not inherit the old one's batches, so everything has to be sent
+// again: only jobs submitted in the new session stay open when it finishes.
+func sessionEndedError(run models.CrawlerRun) error {
+	return userErrorf("upload session %d has ended (status %s), for example because it was idle too long and another user started a session "+
+		"for the source - call start_newspaper_upload to start a new one and submit ALL earlier batches of this upload again, not only the remaining ones: "+
+		"only jobs submitted in the new session stay open when it is finished. Jobs already saved are recognised as duplicates, so nothing is saved twice",
+		run.ID, run.Status)
+}
+
+// ensureRunning is validateSession plus the requirement that the session is
+// still running.
+func ensureRunning(run models.CrawlerRun) error {
+	if run.Status != runStatusRunning {
+		return sessionEndedError(run)
 	}
 	return nil
 }
@@ -667,22 +697,22 @@ func nextStepAfterSave(ctx context.Context, req *mcp.CallToolRequest, moreFromIm
 // finishSession ends an upload session: it closes the earlier open vacancies
 // of the source that no batch of the session contained, then marks the run
 // COMPLETED. If closing fails the run stays RUNNING so finishing can be
-// repeated; a session already COMPLETED is reported as finished.
-func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Services, crawlerRunID uint, sourceName string) (finishNewspaperUploadOutput, error) {
-	out := finishNewspaperUploadOutput{Source: sourceName, CrawlerRunID: crawlerRunID}
+// repeated; a session already COMPLETED is reported as finished. The session
+// must belong to the caller and to the source.
+func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Services, crawlerRunID uint, source models.Source, userID string) (finishNewspaperUploadOutput, error) {
+	out := finishNewspaperUploadOutput{Source: source.Name, CrawlerRunID: crawlerRunID}
 
-	status, err := checkSessionRun(ctx, svcs, crawlerRunID)
+	run, err := validateSession(ctx, svcs, crawlerRunID, source, userID)
 	if err != nil {
 		return out, err
 	}
-	switch status {
+	switch run.Status {
 	case runStatusCompleted:
 		out.Message = "This upload session was already finished."
 		return out, nil
 	case runStatusRunning:
 	default:
-		return out, userErrorf("upload session %d has ended (status %s), for example because another crawler run or upload session started, "+
-			"so no earlier vacancies were closed - start a new session; batches already saved stay saved", crawlerRunID, status)
+		return out, sessionEndedError(run)
 	}
 
 	// Reconcile runs under the work context, so a database lock cannot keep it
@@ -691,7 +721,7 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 	workCtx, cancelWork := budget.withCutoff(ctx)
 	defer cancelWork()
 
-	closed, err := svcs.JobPosts.ReconcileStaleVacancies(workCtx, crawlerRunID, []string{sourceName})
+	closed, err := svcs.JobPosts.ReconcileStaleVacancies(workCtx, crawlerRunID, []string{source.Name})
 	if err != nil {
 		log.Printf("reconcile after manual run %d failed: %v", crawlerRunID, err)
 		out.Message = "The vacancies are saved, but the upload could not be finished."
@@ -708,11 +738,10 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 }
 
 // startUpload runs the start of an upload session: the Yes / No question, the
-// source, the check that no other session is running for the same source, and
-// creating the session. The check comes before the run is created because
-// creating a run marks every other running run as failed, which would end the
-// other person's session.
-func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, in startNewspaperUploadInput, window time.Duration) (startNewspaperUploadOutput, error) {
+// source, and creating, resuming or refusing the session. The database allows
+// one running session per source, and starting one never ends any other run, so
+// sessions for other sources and web crawler runs are not affected.
+func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, svcs *service.Services, in startNewspaperUploadInput, userID string, idle time.Duration) (startNewspaperUploadOutput, error) {
 	if canAsk {
 		ready, err := askYesNo(ctx, session, startUploadQuestion, "Ready to proceed?")
 		if err != nil {
@@ -731,23 +760,34 @@ func startUpload(ctx context.Context, session *mcp.ServerSession, canAsk bool, s
 		return out, err
 	}
 
-	startedAt, err := svcs.CrawlerRuns.ActiveManualSession(ctx, source.Name, time.Now().Add(-window))
-	if err != nil {
-		return startNewspaperUploadOutput{}, err
-	}
-	if startedAt != nil {
+	run, resumed, err := svcs.CrawlerRuns.CreateManualUploadSession(ctx, source.ID, userID, idle)
+	var busy *service.UploadSessionBusyError
+	if errors.As(err, &busy) {
+		message := fmt.Sprintf("Another user has an upload session for %q in progress", source.Name)
+		if !busy.LastActivityAt.IsZero() {
+			message += fmt.Sprintf(" (last used %d minutes ago)", int(time.Since(busy.LastActivityAt).Minutes()))
+		}
 		return startNewspaperUploadOutput{
 			Status: startSourceBusy,
 			Source: source.Name,
-			Message: fmt.Sprintf("Another upload session for %q is in progress (started %d minutes ago). Nothing was started, "+
-				"so the other session is not affected. Tell the user, and suggest asking the other person to finish it or trying again later.",
-				source.Name, int(time.Since(*startedAt).Minutes())),
+			Message: message + ". Nothing was started, so their session is not affected. Tell the user, and suggest asking them to finish it, " +
+				"or trying again later: a session that stays idle is replaced.",
 		}, nil
 	}
-
-	run, err := svcs.CrawlerRuns.CreateCrawlerRun(ctx)
 	if err != nil {
 		return startNewspaperUploadOutput{}, err
+	}
+
+	if resumed {
+		return startNewspaperUploadOutput{
+			Status:           startResumed,
+			CrawlerRunID:     run.ID,
+			Source:           source.Name,
+			MaxJobsPerSubmit: maxJobsPerSubmit,
+			Message: "You already had an upload session for " + source.Name + ", so it was resumed. Batches saved in it earlier are kept. " +
+				"If you are not sure which batches were already submitted, submit them again: duplicates are recognised, so nothing is saved twice. " +
+				"Submit with this crawler_run_id and source, one batch per call. " + showBatchReminder,
+		}, nil
 	}
 	return startNewspaperUploadOutput{
 		Status:           startStarted,
@@ -814,7 +854,7 @@ func chooseStartSource(ctx context.Context, session *mcp.ServerSession, canAsk b
 // cancelled when the process starts shutting down; a submission in progress
 // then stops retrying, and all ingestion is cut off drainWorkBudget after
 // shutdown began, however late each submission started.
-func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, activeSessionWindow time.Duration) {
+func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svcs *service.Services, ingestionSvc *ingestion.IngestionService, sessionIdleWindow time.Duration) {
 	budget := newDrainBudget(shutdown, drainWorkBudget)
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -824,11 +864,14 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"in batches of at most 10 (Yes / No form), then lets the user pick which newspaper (source) the images " +
 			"came from, and starts the session. Results by 'status': 'cancelled' - the user chose No or closed the source " +
 			"box: stop, nothing was created. 'started' - it returns 'crawler_run_id', the session id, and 'source': pass " +
-			"both to every submit_newspaper_vacancies call and to finish_newspaper_upload. 'choose_source' - the client " +
+			"both to every submit_newspaper_vacancies call and to finish_newspaper_upload. 'resumed' - the user already had " +
+			"a session for this source and it continues: batches saved in it earlier are kept, and if unsure which were " +
+			"submitted, submit them again (duplicates are recognised). 'choose_source' - the client " +
 			"cannot show the source box: ask the user to pick one of the returned 'sources' (" + askFallbackHint + "), " +
 			"then call this tool again with 'source' set (and user_confirmed=true if the Yes / No question was also " +
-			"asked in chat). Never invent a source name. 'source_busy' - another upload session for this source is in " +
-			"progress: tell the user, do not retry, and suggest they ask the other person to finish or try again later. " +
+			"asked in chat). Never invent a source name. 'source_busy' - another user has an upload session for this source " +
+			"in progress: tell the user, do not retry, and suggest they ask the other person to finish it or try again later " +
+			"(a session that stays idle is replaced). " +
 			"'no_sources' - tell the user to add a source from the dashboard and try again. If the client cannot show " +
 			"the Yes / No form, this tool says so: ask the user the question (" + askFallbackHint + ") and call it " +
 			"again with user_confirmed=true only after their explicit yes. If it fails with a missing-scope error, " +
@@ -837,7 +880,11 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if !hasScope(req, submitNewspaperVacanciesScope) {
 			return nil, nil, errMissingUploadScope
 		}
-		out, err := startUpload(ctx, req.Session, clientSupportsElicitation(req), svcs, in, activeSessionWindow)
+		userID, err := callerID(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := startUpload(ctx, req.Session, clientSupportsElicitation(req), svcs, in, userID, sessionIdleWindow)
 		if err != nil {
 			return nil, nil, toolErrorUnlessUser("start_newspaper_upload", err)
 		}
@@ -878,7 +925,9 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"user, and call this tool again with those jobs corrected (nothing earlier was closed, so resubmitting only the " +
 			"failed jobs is fine). If 'interrupted' is true the upload was stopped before it finished: tell the user, and call " +
 			"this tool again with this batch's jobs (jobs already saved are recognised as duplicates, so nothing is saved twice). " +
-			"If it fails because the session has ended, tell the user the session ended and start a new one.\n\n" +
+			"If it fails because the session has ended, tell the user, start a new session with start_newspaper_upload and submit ALL " +
+			"earlier batches of this upload again, not only the remaining ones: only jobs submitted in the new session stay open " +
+			"when it is finished (jobs already saved are recognised as duplicates). Only the user who started a session can submit to it.\n\n" +
 			"If the client cannot show the form, this tool says so: then show the batch in the chat, ask the user " +
 			"Yes / No / Edit (" + askFallbackHint + ") and call it again with user_confirmed=true only after their explicit yes.\n\n" +
 			"IMPORTANT: never invent a source name - use the source returned by start_newspaper_upload.",
@@ -901,8 +950,21 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if err != nil {
 			return nil, nil, toolErrorUnlessUser("submit_newspaper_vacancies", err)
 		}
-		if err := ensureRunningSession(ctx, svcs, in.CrawlerRunID); err != nil {
+		userID, err := callerID(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		run, err := validateSession(ctx, svcs, in.CrawlerRunID, source, userID)
+		if err == nil {
+			err = ensureRunning(run)
+		}
+		if err != nil {
 			return nil, nil, toolErrorUnlessUser("submit_newspaper_vacancies", err)
+		}
+		// The user may take a while to review the batch, and ingestion may take
+		// minutes: keep the session from looking idle in the meantime.
+		if err := svcs.CrawlerRuns.TouchSessionActivity(ctx, run.ID); err != nil {
+			return nil, nil, toolError("submit_newspaper_vacancies", err)
 		}
 
 		// Only the first maxJobsPerSubmit jobs are processed; the rest are dropped
@@ -945,6 +1007,10 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 				"this client cannot show a confirmation form: show the extracted jobs to the user in the chat, then ask " +
 					"Save these vacancies? with the options Yes, No and Edit. " + askFallbackHint +
 					" Call this tool again with user_confirmed=true only after their explicit yes")
+		}
+
+		if err := svcs.CrawlerRuns.TouchSessionActivity(ctx, run.ID); err != nil {
+			return nil, nil, toolError("submit_newspaper_vacancies", err)
 		}
 
 		runID := in.CrawlerRunID
@@ -996,7 +1062,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			out.Message += " " + showBatchReminder
 		}
 		if out.NextStep == nextStepFinished {
-			fin, err := finishSession(ctx, budget, svcs, runID, source.Name)
+			fin, err := finishSession(ctx, budget, svcs, runID, source, userID)
 			if err != nil {
 				out.NextStep = nextStepAskUser
 				out.FinishError = err.Error()
@@ -1016,7 +1082,7 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 			"the session contained, and ends the session. Normally the user chooses Finish in the form shown by " +
 			"submit_newspaper_vacancies and this is done for them. Call this tool only when the user asks to finish in the chat " +
 			"(for example the client cannot show forms, or a submit result says to). Pass the session's crawler_run_id and the " +
-			"source. Calling it again for a finished session is harmless. The result has 'reconciled_stale_jobs' (how many " +
+			"source. Only the user who started the session can finish it. Calling it again for a finished session is harmless. The result has 'reconciled_stale_jobs' (how many " +
 			"earlier vacancies were closed - tell the user if above 0) and, if set, 'reconcile_note' - tell the user what it " +
 			"says and call this tool again.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in finishNewspaperUploadInput) (*mcp.CallToolResult, any, error) {
@@ -1027,7 +1093,11 @@ func registerManualUploadTools(server *mcp.Server, shutdown context.Context, svc
 		if err != nil {
 			return nil, nil, toolErrorUnlessUser("finish_newspaper_upload", err)
 		}
-		out, err := finishSession(ctx, budget, svcs, in.CrawlerRunID, source.Name)
+		userID, err := callerID(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := finishSession(ctx, budget, svcs, in.CrawlerRunID, source, userID)
 		if err != nil {
 			return nil, nil, toolErrorUnlessUser("finish_newspaper_upload", err)
 		}

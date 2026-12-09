@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// UploadSessionBusyError is returned when another user already has a running
+// upload session for the source.
+type UploadSessionBusyError = repositories.UploadSessionBusyError
+
 // CrawlerRunService fronts the Store's crawler-run tracking methods.
 type CrawlerRunService struct {
 	store *repositories.Store
@@ -42,8 +46,19 @@ func (s *CrawlerRunService) CompleteCrawlerRun(ctx context.Context, id uint, sta
 	return s.store.CompleteCrawlerRun(ctx, id, status)
 }
 
-// ActiveManualSession returns when the newest running upload session with saved
-// jobs for the source started, or nil if there is none since the given time.
-func (s *CrawlerRunService) ActiveManualSession(ctx context.Context, sourceName string, since time.Time) (*time.Time, error) {
-	return s.store.ActiveManualSession(ctx, sourceName, since)
+// CreateManualUploadSession starts, resumes or refuses a newspaper upload
+// session for the source; see the store method for the rules. It never touches
+// any other run.
+func (s *CrawlerRunService) CreateManualUploadSession(ctx context.Context, sourceID uint, userID string, idleWindow time.Duration) (models.CrawlerRun, bool, error) {
+	return s.store.CreateManualUploadSession(ctx, sourceID, userID, idleWindow)
+}
+
+// GetUploadSession returns the crawler run with this id.
+func (s *CrawlerRunService) GetUploadSession(ctx context.Context, id uint) (models.CrawlerRun, error) {
+	return s.store.GetUploadSession(ctx, id)
+}
+
+// TouchSessionActivity records that the upload session was just used.
+func (s *CrawlerRunService) TouchSessionActivity(ctx context.Context, id uint) error {
+	return s.store.TouchSessionActivity(ctx, id)
 }

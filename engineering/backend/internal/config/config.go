@@ -27,9 +27,9 @@ type DBConfig struct {
 type MCPConfig struct {
 	ResourceID    string
 	PublicBaseURL string
-	// ActiveSessionWindow is how long a running newspaper upload session that
-	// has saved jobs blocks another session for the same source.
-	ActiveSessionWindow time.Duration
+	// SessionIdleWindow is how long a running newspaper upload session can go
+	// without saving a batch before another user may replace it.
+	SessionIdleWindow time.Duration
 }
 
 // Validate reports missing or malformed MCP settings. PublicBaseURL is put
@@ -139,9 +139,9 @@ func LoadConfig() *Config {
 			MetadataCacheTTL: time.Duration(envIntOrDefault("INGESTION_METADATA_CACHE_TTL_MINUTES", 30)) * time.Minute,
 		},
 		MCP: MCPConfig{
-			ResourceID:          os.Getenv("MCP_RESOURCE_ID"),
-			PublicBaseURL:       os.Getenv("MCP_PUBLIC_BASE_URL"),
-			ActiveSessionWindow: time.Duration(envPositiveIntOrDefault("MCP_ACTIVE_SESSION_WINDOW_MINUTES", 180)) * time.Minute,
+			ResourceID:        os.Getenv("MCP_RESOURCE_ID"),
+			PublicBaseURL:     os.Getenv("MCP_PUBLIC_BASE_URL"),
+			SessionIdleWindow: time.Duration(envPositiveIntOrDefault("MCP_SESSION_IDLE_MINUTES", 180)) * time.Minute,
 		},
 		Server: ServerConfig{
 			Port:       envOrDefault("PORT", "8080"),

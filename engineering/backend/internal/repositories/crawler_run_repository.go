@@ -3,23 +3,32 @@ package repositories
 import (
 	"context"
 	"errors"
+	"fmt"
 	"marketlens-go-backend/internal/models"
+	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
+// CreateCrawlerRun starts a web crawler run. Only other running web crawler
+// runs are marked FAILED: a newspaper upload session is never ended by a
+// crawler starting.
 func (r *Store) CreateCrawlerRun(ctx context.Context) (models.CrawlerRun, error) {
 	now := time.Now()
 	run := models.CrawlerRun{
 		StartedAt: &now,
 		Status:    "RUNNING",
+		Kind:      models.CrawlerRunKindCrawler,
+		CreatedBy: models.CreatedByCrawler,
 	}
 
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now()
 		err := tx.Model(&models.CrawlerRun{}).
-			Where("status = ?", "RUNNING").
+			Where("status = ? AND kind = ?", "RUNNING", models.CrawlerRunKindCrawler).
 			Updates(map[string]interface{}{
 				"status":      "FAILED",
 				"finished_at": &now,
@@ -67,25 +76,126 @@ func (r *Store) CompleteCrawlerRun(ctx context.Context, id uint, status string) 
 	return nil
 }
 
-// ActiveManualSession returns when the newest running session that has saved
-// jobs for the named source started, or nil if there is none. Only runs that
-// started after since count, so a session that was abandoned long ago stops
-// blocking the source. A manual source only receives jobs from manual uploads,
-// so a running run with jobs for it is a manual upload session. A session that
-// has not saved anything yet is not found.
-func (r *Store) ActiveManualSession(ctx context.Context, sourceName string, since time.Time) (*time.Time, error) {
-	var run models.CrawlerRun
-	err := r.db.WithContext(ctx).
-		Where("status = ? AND started_at > ?", "RUNNING", since).
-		Where("EXISTS (SELECT 1 FROM meta_data m JOIN source s ON s.id = m.source_id "+
-			"WHERE m.crawler_run_id = crawler_runs.id AND s.name = ? AND s.deleted_at IS NULL)", sourceName).
-		Order("started_at DESC").
-		Take(&run).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
+// UploadSessionBusyError means another user already has a running upload
+// session for the source. LastActivityAt is when it was last used, or the zero
+// time if that is not known (the database refused a concurrent start).
+type UploadSessionBusyError struct {
+	LastActivityAt time.Time
+}
+
+func (e *UploadSessionBusyError) Error() string {
+	return "an upload session for this source is already in progress"
+}
+
+// lastActivity is when a session was last used: its last saved batch, or its
+// start if it has saved nothing.
+func lastActivity(run models.CrawlerRun) time.Time {
+	if run.LastActivityAt != nil {
+		return *run.LastActivityAt
 	}
+	if run.StartedAt != nil {
+		return *run.StartedAt
+	}
+	return run.CreatedAt
+}
+
+// isUniqueViolation reports whether err is a unique constraint violation, from
+// Postgres (SQLSTATE 23505) or from SQLite, which the tests use.
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	return strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+// CreateManualUploadSession starts a newspaper upload session for the source,
+// owned by userID. It never touches any other run. If the source already has a
+// running session:
+//   - one idle for longer than idleWindow is marked FAILED, closing no
+//     vacancies, and a new session is created;
+//   - the same user's session that is still active is returned (resumed);
+//   - another user's session that is still active is refused with
+//     *UploadSessionBusyError.
+//
+// The database allows only one running session per source, so two starts at the
+// same moment cannot both succeed: the second is refused the same way.
+func (r *Store) CreateManualUploadSession(ctx context.Context, sourceID uint, userID string, idleWindow time.Duration) (run models.CrawlerRun, resumed bool, err error) {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		now := time.Now()
+
+		var existing models.CrawlerRun
+		findErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("status = ? AND kind = ? AND source_id = ?", "RUNNING", models.CrawlerRunKindManualUpload, sourceID).
+			Take(&existing).Error
+		switch {
+		case findErr == nil:
+			last := lastActivity(existing)
+			if now.Sub(last) <= idleWindow {
+				if existing.CreatedBy != userID {
+					return &UploadSessionBusyError{LastActivityAt: last}
+				}
+				if err := tx.Model(&models.CrawlerRun{}).Where("id = ?", existing.ID).
+					Update("last_activity_at", &now).Error; err != nil {
+					return err
+				}
+				existing.LastActivityAt = &now
+				run, resumed = existing, true
+				return nil
+			}
+			// Idle too long: it is abandoned. End it without closing any vacancy.
+			if err := tx.Model(&models.CrawlerRun{}).Where("id = ?", existing.ID).
+				Updates(map[string]interface{}{"status": "FAILED", "finished_at": &now}).Error; err != nil {
+				return err
+			}
+		case errors.Is(findErr, gorm.ErrRecordNotFound):
+		default:
+			return findErr
+		}
+
+		run = models.CrawlerRun{
+			StartedAt:      &now,
+			Status:         "RUNNING",
+			Kind:           models.CrawlerRunKindManualUpload,
+			SourceID:       &sourceID,
+			CreatedBy:      userID,
+			LastActivityAt: &now,
+		}
+		return tx.Create(&run).Error
+	})
 	if err != nil {
-		return nil, err
+		var busy *UploadSessionBusyError
+		if errors.As(err, &busy) {
+			return models.CrawlerRun{}, false, err
+		}
+		if isUniqueViolation(err) {
+			return models.CrawlerRun{}, false, &UploadSessionBusyError{}
+		}
+		return models.CrawlerRun{}, false, fmt.Errorf("starting upload session: %w", err)
 	}
-	return run.StartedAt, nil
+	return run, resumed, nil
+}
+
+// GetUploadSession returns the crawler run with this id, or
+// gorm.ErrRecordNotFound. The caller checks its kind, source and owner.
+func (r *Store) GetUploadSession(ctx context.Context, id uint) (models.CrawlerRun, error) {
+	var run models.CrawlerRun
+	if err := r.db.WithContext(ctx).First(&run, id).Error; err != nil {
+		return models.CrawlerRun{}, err
+	}
+	return run, nil
+}
+
+// TouchSessionActivity records that the upload session was just used, so it is
+// not treated as idle. A run that no longer exists is gorm.ErrRecordNotFound.
+func (r *Store) TouchSessionActivity(ctx context.Context, id uint) error {
+	now := time.Now()
+	res := r.db.WithContext(ctx).Model(&models.CrawlerRun{}).Where("id = ?", id).Update("last_activity_at", &now)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }
