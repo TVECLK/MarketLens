@@ -265,7 +265,7 @@ func TestStore_FinishUploadSession(t *testing.T) {
 		inSession := seedActiveJob(t, db, "in session", 1, &dn, &session.ID, "bucket_in")
 		otherSource := seedActiveJob(t, db, "other source", 1, &ld, &old.ID, "bucket_other")
 
-		closed, err := store.FinishUploadSession(ctx, session.ID, "Daily News")
+		closed, err := store.FinishUploadSession(ctx, session.ID)
 		if err != nil || closed != 1 {
 			t.Fatalf("closed %d, err %v; want 1 closed", closed, err)
 		}
@@ -300,7 +300,7 @@ func TestStore_FinishUploadSession(t *testing.T) {
 		}
 		bobsJob := seedActiveJob(t, db, "bob's", 1, &dn, &second.ID, "bucket_b")
 
-		closed, err := store.FinishUploadSession(ctx, first.ID, "Daily News")
+		closed, err := store.FinishUploadSession(ctx, first.ID)
 
 		var notRunning *repositories.UploadSessionNotRunningError
 		if !errors.As(err, &notRunning) || notRunning.Status != "FAILED" || closed != 0 {
@@ -324,13 +324,13 @@ func TestStore_FinishUploadSession(t *testing.T) {
 		store := repositories.NewStore(db)
 		dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
 		old, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
-		if _, err := store.FinishUploadSession(ctx, old.ID, "Daily News"); err != nil {
+		if _, err := store.FinishUploadSession(ctx, old.ID); err != nil {
 			t.Fatalf("first finish: %v", err)
 		}
 		other := seedCrawlerRun(t, db)
 		job := seedActiveJob(t, db, "job", 1, &dn, &other, "bucket_a")
 
-		closed, err := store.FinishUploadSession(ctx, old.ID, "Daily News")
+		closed, err := store.FinishUploadSession(ctx, old.ID)
 
 		var notRunning *repositories.UploadSessionNotRunningError
 		if !errors.As(err, &notRunning) || notRunning.Status != "COMPLETED" || closed != 0 {
@@ -341,10 +341,96 @@ func TestStore_FinishUploadSession(t *testing.T) {
 		}
 	})
 
+	t.Run("closes the session's stored source even if its name was reassigned", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		old, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+		if err := store.CompleteCrawlerRun(ctx, old.ID, "COMPLETED"); err != nil {
+			t.Fatalf("complete: %v", err)
+		}
+		session, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+		staleOriginal := seedActiveJob(t, db, "stale, original source", 1, &dn, &old.ID, "bucket_a")
+
+		// An administrator renames the session's source and gives its old name to a
+		// different source, which also has a stale vacancy.
+		if err := db.Model(&models.Source{}).Where("id = ?", dn).Update("name", "Daily News (old)").Error; err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+		newOwner := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		staleOther := seedActiveJob(t, db, "stale, other source", 1, &newOwner, &old.ID, "bucket_b")
+
+		closed, err := store.FinishUploadSession(ctx, session.ID)
+		if err != nil || closed != 1 {
+			t.Fatalf("closed %d, err %v; want 1 closed", closed, err)
+		}
+		if loadMeta(t, db, staleOriginal).EndDate == nil {
+			t.Error("the session's own source was not reconciled")
+		}
+		if loadMeta(t, db, staleOther).EndDate != nil {
+			t.Error("the source that now holds the old name had a vacancy closed")
+		}
+	})
+
+	t.Run("a source that was disabled or deleted keeps its open jobs", func(t *testing.T) {
+		for name, change := range map[string]func(db *gorm.DB, id uint) error{
+			"disabled": func(db *gorm.DB, id uint) error {
+				return db.Model(&models.Source{}).Where("id = ?", id).Update("is_active", false).Error
+			},
+			"deleted": func(db *gorm.DB, id uint) error { return db.Delete(&models.Source{}, id).Error },
+		} {
+			t.Run(name, func(t *testing.T) {
+				db := testutil.SetupTestDB(t)
+				store := repositories.NewStore(db)
+				dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+				old, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+				if err := store.CompleteCrawlerRun(ctx, old.ID, "COMPLETED"); err != nil {
+					t.Fatalf("complete: %v", err)
+				}
+				session, _, _ := store.CreateManualUploadSession(ctx, dn, "alice", idleWindow)
+				stale := seedActiveJob(t, db, "stale", 1, &dn, &old.ID, "bucket_a")
+				if err := change(db, dn); err != nil {
+					t.Fatalf("change source: %v", err)
+				}
+
+				closed, err := store.FinishUploadSession(ctx, session.ID)
+				if err != nil || closed != 0 {
+					t.Fatalf("closed %d, err %v; want nothing closed", closed, err)
+				}
+				if loadMeta(t, db, stale).EndDate != nil {
+					t.Error("a vacancy of a source that is no longer active was closed")
+				}
+			})
+		}
+	})
+
+	t.Run("a web crawler run is not an upload session", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := repositories.NewStore(db)
+		dn := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
+		other := seedCrawlerRun(t, db)
+		job := seedActiveJob(t, db, "job", 1, &dn, &other, "bucket_a")
+		crawler, err := store.CreateCrawlerRun(ctx)
+		if err != nil {
+			t.Fatalf("crawler run: %v", err)
+		}
+
+		closed, err := store.FinishUploadSession(ctx, crawler.ID)
+		if !errors.Is(err, repositories.ErrNotUploadSession) || closed != 0 {
+			t.Fatalf("closed %d, err %v; want ErrNotUploadSession and nothing closed", closed, err)
+		}
+		if loadMeta(t, db, job).EndDate != nil {
+			t.Error("finishing a crawler run as an upload session closed a vacancy")
+		}
+		if got := loadRun(t, db, crawler.ID); got.Status != "RUNNING" {
+			t.Errorf("the crawler run is %q, want it untouched (RUNNING)", got.Status)
+		}
+	})
+
 	t.Run("an unknown run is not found", func(t *testing.T) {
 		db := testutil.SetupTestDB(t)
 		store := repositories.NewStore(db)
-		if _, err := store.FinishUploadSession(ctx, 9999, "Daily News"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		if _, err := store.FinishUploadSession(ctx, 9999); !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Errorf("err = %v, want not found", err)
 		}
 	})

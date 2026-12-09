@@ -723,7 +723,7 @@ func finishSession(ctx context.Context, budget *drainBudget, svcs *service.Servi
 	workCtx, cancelWork := budget.withCutoff(ctx)
 	defer cancelWork()
 
-	closed, err := svcs.CrawlerRuns.FinishUploadSession(workCtx, crawlerRunID, source.Name)
+	closed, err := svcs.CrawlerRuns.FinishUploadSession(workCtx, crawlerRunID)
 	var notRunning *service.UploadSessionNotRunningError
 	if errors.As(err, &notRunning) {
 		if notRunning.Status == runStatusCompleted {

@@ -67,9 +67,10 @@ func (s *CrawlerRunService) TouchSessionActivity(ctx context.Context, id uint) e
 	return s.store.TouchSessionActivity(ctx, id)
 }
 
-// FinishUploadSession closes the source's vacancies that the upload session did
-// not contain and marks the session COMPLETED, atomically and only if it is
-// still running. It returns the number of vacancies closed.
-func (s *CrawlerRunService) FinishUploadSession(ctx context.Context, runID uint, sourceName string) (int64, error) {
-	return s.store.FinishUploadSession(ctx, runID, sourceName)
+// FinishUploadSession closes the vacancies of the session's own source that the
+// upload session did not contain and marks the session COMPLETED, atomically
+// and only if it is still running. The source is the one stored on the session.
+// It returns the number of vacancies closed.
+func (s *CrawlerRunService) FinishUploadSession(ctx context.Context, runID uint) (int64, error) {
+	return s.store.FinishUploadSession(ctx, runID)
 }

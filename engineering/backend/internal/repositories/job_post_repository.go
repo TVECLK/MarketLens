@@ -177,13 +177,31 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 // closeStaleVacancies closes the open jobs of the named sources that are not
 // stamped with currentRunID and removes their LSH rows. It runs inside the
 // caller's transaction, so the caller can make it atomic with other changes.
+//
+// Only active, non-deleted sources are reconciled, whatever their type: a
+// source disabled or deleted mid-run keeps its open jobs.
 func closeStaleVacancies(tx *gorm.DB, currentRunID uint, sources []string) (int64, error) {
+	return closeStale(tx, currentRunID,
+		"source_id IN (SELECT id FROM source WHERE name IN ? AND is_active = ? AND deleted_at IS NULL)",
+		sources, true)
+}
+
+// closeStaleVacanciesBySourceID is closeStaleVacancies for one source picked by
+// its id. A name can be reassigned to a different source after a session
+// started, so a manual upload session closes vacancies by the id it stored.
+func closeStaleVacanciesBySourceID(tx *gorm.DB, currentRunID uint, sourceID uint) (int64, error) {
+	return closeStale(tx, currentRunID,
+		"source_id IN (SELECT id FROM source WHERE id = ? AND is_active = ? AND deleted_at IS NULL)",
+		sourceID, true)
+}
+
+// closeStale closes the open jobs that match sourceCond (with sourceArgs) and
+// are not stamped with currentRunID, and removes their LSH rows.
+func closeStale(tx *gorm.DB, currentRunID uint, sourceCond string, sourceArgs ...interface{}) (int64, error) {
 	now := time.Now()
 
-	// Only active, non-deleted sources are reconciled, whatever their type:
-	// a source disabled or deleted mid-run keeps its open jobs.
-	const staleCond = "(crawler_run_id IS NULL OR crawler_run_id <> ?) AND end_date IS NULL AND source_id IN (SELECT id FROM source WHERE name IN ? AND is_active = ? AND deleted_at IS NULL)"
-	staleArgs := []interface{}{currentRunID, sources, true}
+	staleCond := "(crawler_run_id IS NULL OR crawler_run_id <> ?) AND end_date IS NULL AND " + sourceCond
+	staleArgs := append([]interface{}{currentRunID}, sourceArgs...)
 	stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
 
 	if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {

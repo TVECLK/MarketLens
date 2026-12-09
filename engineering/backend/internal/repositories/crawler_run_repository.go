@@ -213,27 +213,38 @@ func (e *UploadSessionNotRunningError) Error() string {
 	return "upload session is not running (status " + e.Status + ")"
 }
 
+// ErrNotUploadSession means the run is not a newspaper upload session with a
+// source, so it cannot be finished as one.
+var ErrNotUploadSession = errors.New("run is not an upload session")
+
 // FinishUploadSession ends a newspaper upload session: in one transaction it
-// locks the run, checks it is still RUNNING, closes the source's open jobs that
-// the session did not contain, and marks the run COMPLETED. Doing all of it
-// under the lock matters: CreateManualUploadSession locks the same row to
-// replace an idle session, so the two cannot interleave. Without it, a session
-// replaced between the caller's status check and the reconcile would still
-// close the vacancies its replacement just saved, since they carry another run
-// id. A session that is not RUNNING closes nothing and returns
-// *UploadSessionNotRunningError. It returns the number of vacancies closed.
-func (r *Store) FinishUploadSession(ctx context.Context, runID uint, sourceName string) (int64, error) {
+// locks the run, checks it is still RUNNING, closes the open jobs of the
+// session's source that the session did not contain, and marks the run
+// COMPLETED. The source is the source_id stored on the session when it started,
+// not a name: a name can be reassigned to a different source in the meantime.
+//
+// Doing all of it under the lock matters: CreateManualUploadSession locks the
+// same row to replace an idle session, so the two cannot interleave. Without
+// it, a session replaced between the caller's status check and the reconcile
+// would still close the vacancies its replacement just saved, since they carry
+// another run id. A session that is not RUNNING closes nothing and returns
+// *UploadSessionNotRunningError; a run that is not an upload session returns
+// ErrNotUploadSession. It returns the number of vacancies closed.
+func (r *Store) FinishUploadSession(ctx context.Context, runID uint) (int64, error) {
 	var closed int64
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var run models.CrawlerRun
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&run, runID).Error; err != nil {
 			return err
 		}
+		if run.Kind != models.CrawlerRunKindManualUpload || run.SourceID == nil {
+			return ErrNotUploadSession
+		}
 		if run.Status != "RUNNING" {
 			return &UploadSessionNotRunningError{Status: run.Status}
 		}
 
-		n, err := closeStaleVacancies(tx, runID, []string{sourceName})
+		n, err := closeStaleVacanciesBySourceID(tx, runID, *run.SourceID)
 		if err != nil {
 			return err
 		}
