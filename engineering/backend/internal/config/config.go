@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"strconv"
@@ -141,7 +142,7 @@ func LoadConfig() *Config {
 		MCP: MCPConfig{
 			ResourceID:        os.Getenv("MCP_RESOURCE_ID"),
 			PublicBaseURL:     os.Getenv("MCP_PUBLIC_BASE_URL"),
-			SessionIdleWindow: time.Duration(envPositiveIntOrDefault("MCP_SESSION_IDLE_MINUTES", 180)) * time.Minute,
+			SessionIdleWindow: envMinutesOrDefault("MCP_SESSION_IDLE_MINUTES", 180),
 		},
 		Server: ServerConfig{
 			Port:       envOrDefault("PORT", "8080"),
@@ -172,13 +173,23 @@ func envIntOrDefault(key string, def int) int {
 	return n
 }
 
-// envPositiveIntOrDefault is envIntOrDefault, but a zero or negative value also
-// falls back to def, for settings where such a value would make no sense.
-func envPositiveIntOrDefault(key string, def int) int {
-	if n := envIntOrDefault(key, def); n > 0 {
-		return n
+// maxDurationMinutes is the largest number of minutes a time.Duration can hold.
+// A larger count wraps around when multiplied by time.Minute, and can come out
+// as a small positive duration.
+const maxDurationMinutes = math.MaxInt64 / int64(time.Minute)
+
+// envMinutesOrDefault reads a number of minutes from an env var and returns it
+// as a duration. An unset, non-numeric, zero, negative or too large value falls
+// back to defMinutes: the range is checked before multiplying, so an
+// out-of-range value can never wrap into a small duration.
+func envMinutesOrDefault(key string, defMinutes int64) time.Duration {
+	minutes := defMinutes
+	if val := os.Getenv(key); val != "" {
+		if n, err := strconv.ParseInt(val, 10, 64); err == nil && n > 0 && n <= maxDurationMinutes {
+			minutes = n
+		}
 	}
-	return def
+	return time.Duration(minutes) * time.Minute
 }
 
 // envFloatOrDefault reads a float env var, falling back to def if it's
