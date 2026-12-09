@@ -76,7 +76,9 @@ class _FakeBrowser:
         result = self.pages[page]
         if page == 1 and self.total_ads:
             text = f"Showing 1-25 of {self.total_ads:,} ads"
-            return SimpleNamespace(success=result.success, html=text, links=result.links)
+            return SimpleNamespace(
+                success=result.success, html=text, links=result.links
+            )
         return result
 
     async def arun_many(self, urls, config=None, dispatcher=None):
