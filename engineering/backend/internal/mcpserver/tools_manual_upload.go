@@ -31,7 +31,7 @@ type newspaperJob struct {
 	Employer    string `json:"employer" jsonschema:"employer/company name as printed in the ad"`
 	JobRole     string `json:"job_role" jsonschema:"job title / role as printed in the ad"`
 	Location    string `json:"location" jsonschema:"work location, city or region"`
-	Description string `json:"description" jsonschema:"job description: responsibilities, requirements, benefits"`
+	Description string `json:"description" jsonschema:"job description: responsibilities, requirements, benefits. MUST start with the newspaper's publication date as 'Posted on YYYY-MM-DD.' (e.g. 'Posted on 2021-03-14.'), read from the date printed on the newspaper (usually the page header). The system uses this date as the job's posting date for analytics. If the date is not visible, ask the user in the chat - never guess and never use today's date unless the issue really is today's"`
 }
 
 // maxJobsPerSubmit is how many vacancies one submit call may carry, so a call
