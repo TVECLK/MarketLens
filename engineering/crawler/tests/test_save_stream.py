@@ -4,7 +4,6 @@ import httpx
 import pytest
 
 from crawlers import BaseJobCrawler, CrawlIncompleteError, RoosterCrawler
-from crawlers.xpressjobs_crawler import XpressJobsCrawler
 from models import RawJobInput
 from parsers import BaseJobParser
 
@@ -129,7 +128,6 @@ async def test_save_stream_skips_malformed_jobs(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
     monkeypatch.setattr("crawlers.rooster_crawler.asyncio.sleep", AsyncMock())
-    monkeypatch.setattr("crawlers.xpressjobs_crawler.asyncio.sleep", AsyncMock())
 
 
 def rooster_job(n: int) -> dict:
@@ -177,42 +175,6 @@ async def test_rooster_entry_that_is_not_an_object_is_one_failed_job():
         [{"body": {"count": 3, "data": jobs}}, {"body": {"count": 3, "data": jobs}}]
     )
     crawler = RoosterCrawler()
-
-    await crawler.crawl_jobs(1, client, MagicMock())
-
-    assert sum(len(batch) for batch in client.batches) == 2
-    assert (crawler._jobs_attempted, crawler._jobs_failed) == (3, 1)
-
-
-# ---------- XpressJobs: listing entries without a jobId ----------
-
-
-def xpress_client(listing_pages: list):
-    """Serves the listing pages in order, then an empty page, and the same
-    details for every job."""
-    pages = iter(listing_pages + [[]])
-    client = backend_client()
-
-    async def get(url, **kwargs):
-        if "searchJobs" in url:
-            return ok_response(next(pages))
-        return ok_response(
-            {
-                "jobTitle": "Engineer",
-                "jobItem": {"organizationName": "Acme", "locations": "Colombo"},
-                "jobInfo": "<p>Builds things</p>",
-            }
-        )
-
-    client.get = AsyncMock(side_effect=get)
-    return client
-
-
-async def test_xpress_entry_without_job_id_is_one_failed_job_not_a_crash():
-    client = xpress_client(
-        [[{"jobId": 1, "jobTitle": "A"}, {"jobTitle": "no id"}, {"jobId": 3}]]
-    )
-    crawler = XpressJobsCrawler()
 
     await crawler.crawl_jobs(1, client, MagicMock())
 

@@ -3,7 +3,13 @@ package service
 import (
 	"errors"
 	"fmt"
+	"marketlens-go-backend/internal/repositories"
 )
+
+// ErrRunNotRunning marks a request for a crawler run that is no longer
+// RUNNING. Handlers map it to 409 Conflict. It is the repository's error
+// re-exported, so handlers can match it without importing repositories.
+var ErrRunNotRunning = repositories.ErrRunNotRunning
 
 // ErrValidation marks a request as rejected by a business rule (a required
 // field was empty, a referenced parent id doesn't exist, ...) rather than

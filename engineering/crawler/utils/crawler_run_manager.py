@@ -16,6 +16,23 @@ logger = logging.getLogger(__name__)
 HTTP_CLIENT_TIMEOUT_SECONDS = 300.0
 
 
+def describe_counts(result: CrawlResult) -> str:
+    """The counts of a finished crawl, for the log. An incremental crawl also
+    reports its listing: the ads found, how many already had, and how
+    many were new (the only ones it opened)."""
+    counts = (
+        f"{result.jobs_attempted} jobs attempted, {result.jobs_failed} failed, "
+        f"{result.usable_jobs} usable"
+    )
+    if result.ads_listed is None:
+        return counts
+    new_ads = result.ads_listed - result.ads_known
+    return (
+        f"{result.ads_listed} ads listed, {result.ads_known} already stored, "
+        f"{new_ads} new; {counts}"
+    )
+
+
 class CrawlerManager:
     def __init__(self, alert_service: EmailAlertService):
         self._alert_service = alert_service
@@ -181,10 +198,7 @@ class CrawlerManager:
                     "Crawler finished without reporting a result"
                 )
                 return None
-            logger.info(
-                f"--- Finished crawler: {name} ({result.jobs_attempted} jobs attempted, "
-                f"{result.jobs_failed} failed, {result.usable_jobs} usable) ---"
-            )
+            logger.info(f"--- Finished crawler: {name} ({describe_counts(result)}) ---")
             return result.source_name
         except Exception as e:
             logger.error(f"Crawler '{name}' failed: {e}", exc_info=True)

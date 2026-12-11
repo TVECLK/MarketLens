@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"marketlens-go-backend/internal/llm"
 	"marketlens-go-backend/internal/models"
@@ -33,7 +34,15 @@ type RawJobInput struct {
 	// different source between validating the session and saving the job, but
 	// the id cannot. Crawlers leave it zero and keep the name lookup.
 	SourceID uint
+	// ExternalID is the ad's id on its source (an ikman slug, a topjobs job
+	// number, ...), set by crawlers that crawl incrementally. A job with one
+	// is listed in source_listing, so the next check-in finds it. Newspaper
+	// uploads leave it empty.
+	ExternalID string
 }
+
+// maxExternalIDLength caps ExternalID, in characters.
+const maxExternalIDLength = 255
 
 // tooLittleTextMessage is the error for a job whose text is shorter than
 // one shingle, whether it is empty or just a character or two.
@@ -139,6 +148,17 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 
+		externalID := strings.TrimSpace(raw.ExternalID)
+		if utf8.RuneCountInString(externalID) > maxExternalIDLength {
+			log.Printf("ingestion: job %s rejected: external_id is too long", raw.JobID)
+			failures = append(failures, FailedJob{
+				JobID:      raw.JobID,
+				StatusCode: http.StatusBadRequest,
+				Error:      fmt.Sprintf("external_id is longer than %d characters", maxExternalIDLength),
+			})
+			continue
+		}
+
 		// ids start at 1, so a missing crawler_run_id (decoded as 0) is
 		// rejected here without a database lookup.
 		if raw.CrawlerRunID == 0 {
@@ -193,6 +213,25 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			continue
 		}
 
+		// Listing applies only to crawled ads: a newspaper upload has no ad id,
+		// and its writes must go through the session-checked paths below.
+		if sources[srcKey].Type == models.SourceTypeManual {
+			externalID = ""
+		}
+
+		// An ad already stored as an open job only needs this run's id: no
+		// dedup, no LLM. This makes a repeated save of the same ad cheap.
+		if externalID != "" {
+			restamped, err := s.jobPosts.RestampListedJob(ctx, sources[srcKey].ID, externalID, raw.CrawlerRunID)
+			if err != nil {
+				failures = append(failures, saveFailure(raw.JobID, fmt.Errorf("updating listed job: %w", err)))
+				continue
+			}
+			if restamped {
+				continue
+			}
+		}
+
 		// hasUsableText passed above, so this only fails if the two ever
 		// disagree; keep it as a safety net.
 		sig, lshIndexes, err := GenerateMinHashAndLSH(jobData, s.numPerm, s.numBands)
@@ -229,12 +268,18 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 				})
 				continue
 			}
+			// A job the run may not take over is not listed as this ad either:
+			// a check-in would then stamp it with this run all the same.
 			if !restamp {
 				continue
 			}
+			// A crawled ad is also listed as the matched job, so the next
+			// check-in finds it without opening the ad again.
+			update := func(ctx context.Context, jobPostID, crawlerRunID uint) error {
+				return s.jobPosts.UpdateListedDuplicateJob(ctx, jobPostID, crawlerRunID, sources[srcKey].ID, externalID)
+			}
 			// A newspaper upload's run is a session that can be replaced while this
 			// batch is still being processed, so its writes re-check it under a lock.
-			update := s.jobPosts.UpdateDuplicateJob
 			if sources[srcKey].Type == models.SourceTypeManual {
 				update = s.jobPosts.UpdateDuplicateJobInSession
 			}
@@ -274,7 +319,10 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 			})
 		}
 
-		save := s.jobPosts.SaveOneJob
+		// A crawled ad is listed as the saved job (a no-op without an ad id)
+		save := func(ctx context.Context, job *models.JobPost, lshRecords []models.LshIndex) error {
+			return s.jobPosts.SaveListedJob(ctx, job, lshRecords, externalID)
+		}
 		if sources[srcKey].Type == models.SourceTypeManual {
 			save = s.jobPosts.SaveOneJobInSession
 		}
@@ -292,6 +340,17 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 	}
 
 	return failures
+}
+
+// saveFailure reports a failed database write for a job: 422 if the
+// repository marked it permanent (it would fail the same way on a retry),
+// otherwise 503 so the crawler retries it.
+func saveFailure(jobID string, err error) FailedJob {
+	statusCode := http.StatusServiceUnavailable
+	if errors.Is(err, repositories.ErrPermanentSaveFailure) {
+		statusCode = http.StatusUnprocessableEntity
+	}
+	return FailedJob{JobID: jobID, StatusCode: statusCode, Error: err.Error()}
 }
 
 // checkCrawlerRun reports why jobs for the crawler run must be rejected, or
