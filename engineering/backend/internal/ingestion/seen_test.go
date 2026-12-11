@@ -91,6 +91,30 @@ func TestMarkListingsSeen_Rejected(t *testing.T) {
 			},
 			runID: 200, source: "Ikman", ids: []string{"ad-1"}, wantStatus: http.StatusUnprocessableEntity,
 		},
+		{
+			// A newspaper upload session must never stamp crawled jobs
+			name: "newspaper upload session",
+			setup: func(t *testing.T, db *gorm.DB) {
+				src := models.Source{Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}
+				if err := db.Create(&src).Error; err != nil {
+					t.Fatalf("seed source: %v", err)
+				}
+				run := models.CrawlerRun{ID: 300, Status: "RUNNING", Kind: models.CrawlerRunKindManualUpload, SourceID: &src.ID, CreatedBy: "uploader"}
+				if err := db.Create(&run).Error; err != nil {
+					t.Fatalf("seed upload session: %v", err)
+				}
+			},
+			runID: 300, source: "Ikman", ids: []string{"ad-1"}, wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name: "newspaper source",
+			setup: func(t *testing.T, db *gorm.DB) {
+				if err := db.Create(&models.Source{Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}).Error; err != nil {
+					t.Fatalf("seed source: %v", err)
+				}
+			},
+			runID: 200, source: "Daily News", ids: []string{"ad-1"}, wantStatus: http.StatusUnprocessableEntity,
+		},
 		{name: "unregistered source", runID: 200, source: "NoSuchSource", ids: []string{"ad-1"}, wantStatus: http.StatusUnprocessableEntity},
 		{
 			name: "disabled source",

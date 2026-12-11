@@ -170,17 +170,26 @@ func (r *Store) MarkListingsSeen(ctx context.Context, crawlerRunID, sourceID uin
 // the job itself, then its LSH records keyed off the job's real DB id —
 // in its own transaction, isolated from every other job in the batch.
 func (r *Store) SaveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
-	return r.saveOneJob(ctx, job, lshIndexRecords, false)
+	return r.saveOneJob(ctx, job, lshIndexRecords, false, "")
+}
+
+// SaveListedJob is SaveOneJob for a crawled ad with an id on its source
+// (externalID): the ad is listed as the saved job in source_listing. If the
+// ad is already listed as an open job, that job is stamped with the job's
+// crawler run instead and nothing new is saved. An empty externalID saves the
+// job exactly as SaveOneJob does.
+func (r *Store) SaveListedJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex, externalID string) error {
+	return r.saveOneJob(ctx, job, lshIndexRecords, false, externalID)
 }
 
 // SaveOneJobInSession is SaveOneJob for a newspaper upload session: the job is
 // not saved unless the session its crawler_run_id names is still RUNNING,
 // checked under a lock shared with the session's replacement.
 func (r *Store) SaveOneJobInSession(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex) error {
-	return r.saveOneJob(ctx, job, lshIndexRecords, true)
+	return r.saveOneJob(ctx, job, lshIndexRecords, true, "")
 }
 
-func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex, inSession bool) error {
+func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRecords []models.LshIndex, inSession bool, externalID string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if inSession && job.MetaData.CrawlerRunID != nil {
 			if err := lockRunningUploadSession(tx, *job.MetaData.CrawlerRunID); err != nil {
@@ -279,6 +288,9 @@ func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 		}
 		job.MetaData.Source = nil
 
+		// Listed ad: a save of the same ad running at the same time waits here
+		// and then finds the job the first one saved, so the ad is never saved
+		// as two jobs. Its job only needs this run's id.
 		listed := externalID != "" && job.MetaData.SourceID != nil
 		if listed {
 			listedJobID, err := claimListing(tx, *job.MetaData.SourceID, externalID, job.MetaData.CrawlerRunID)
@@ -290,54 +302,7 @@ func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 			}
 		}
 
-		if job.Employer != nil && job.Employer.Name != "" {
-			var employer models.Employer
-			if err := tx.Where(models.Employer{Name: job.Employer.Name}).
-				FirstOrCreate(&employer).Error; err != nil {
-				return wrapSaveErr(err, "employer lookup failed")
-			}
-			job.EmployerID = &employer.ID
-		}
-		job.Employer = nil
-
-		if job.JobType != nil && job.JobType.Type != "" {
-			var jt models.JobType
-			if err := tx.Where(models.JobType{Type: job.JobType.Type}).
-				FirstOrCreate(&jt).Error; err != nil {
-				return wrapSaveErr(err, "job_type lookup failed")
-			}
-			job.JobTypeID = &jt.ID
-		}
-		job.JobType = nil
-
-		var linkedSkills []models.Skill
-		for _, s := range job.Skills {
-			if s.Skill == "" {
-				continue
-			}
-			var skill models.Skill
-			if err := tx.Where(models.Skill{Skill: s.Skill}).
-				FirstOrCreate(&skill).Error; err != nil {
-				return wrapSaveErr(err, fmt.Sprintf("skill '%s' lookup failed", s.Skill))
-			}
-			linkedSkills = append(linkedSkills, skill)
-		}
-		job.Skills = linkedSkills
-
-		if job.MetaData.GeoData != nil && job.MetaData.GeoData.Province != "" {
-			var geo models.GeoData
-			err := tx.Where("province = ?", job.MetaData.GeoData.Province).
-				First(&geo).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w: province '%s' not registered in geo_data",
-					ErrPermanentSaveFailure, job.MetaData.GeoData.Province)
-			} else if err != nil {
-				return wrapSaveErr(err, "geo lookup failed")
-			}
-			job.MetaData.GeoDataID = &geo.ID
-		}
-		job.MetaData.GeoData = nil
-
+		// AiVersion (FirstOrCreate)
 		if job.MetaData.AiVersion != nil && job.MetaData.AiVersion.Version != "" {
 			var av models.AiVersion
 			if err := tx.Where(models.AiVersion{Version: job.MetaData.AiVersion.Version}).
@@ -348,6 +313,7 @@ func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 		}
 		job.MetaData.AiVersion = nil
 
+		// Save JobPost (cascades MetaData + join table)
 		if err := tx.Create(job).Error; err != nil {
 			return wrapSaveErr(err, "job insert failed")
 		}
@@ -374,21 +340,42 @@ func (r *Store) saveOneJob(ctx context.Context, job *models.JobPost, lshIndexRec
 // UpdateDuplicateJob records that an already-saved job was seen again in
 // crawlerRunID, in its own transaction.
 func (r *Store) UpdateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint) error {
-	return r.updateDuplicateJob(ctx, jobPostID, crawlerRunID, false)
+	return r.updateDuplicateJob(ctx, jobPostID, crawlerRunID, false, 0, "")
+}
+
+// UpdateListedDuplicateJob is UpdateDuplicateJob for a crawled ad with an id
+// on its source: the ad (sourceID, externalID) is also listed as the matched
+// job, so the next check-in finds it without opening the ad again. If the ad
+// is already listed on another open job, that job is restamped instead. An
+// empty externalID updates the job exactly as UpdateDuplicateJob does.
+func (r *Store) UpdateListedDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint, sourceID uint, externalID string) error {
+	return r.updateDuplicateJob(ctx, jobPostID, crawlerRunID, false, sourceID, externalID)
 }
 
 // UpdateDuplicateJobInSession is UpdateDuplicateJob for a newspaper upload
 // session: the write is refused unless the session is still RUNNING, checked
 // under a lock shared with the session's replacement.
 func (r *Store) UpdateDuplicateJobInSession(ctx context.Context, jobPostID uint, sessionRunID uint) error {
-	return r.updateDuplicateJob(ctx, jobPostID, sessionRunID, true)
+	return r.updateDuplicateJob(ctx, jobPostID, sessionRunID, true, 0, "")
 }
 
-func (r *Store) updateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint, inSession bool) error {
+func (r *Store) updateDuplicateJob(ctx context.Context, jobPostID uint, crawlerRunID uint, inSession bool, sourceID uint, externalID string) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if inSession {
 			if err := lockRunningUploadSession(tx, crawlerRunID); err != nil {
 				return err
+			}
+		}
+		// The ad may already be listed on another open job (an earlier run, or
+		// a save running at the same time): that job is restamped instead, and
+		// the ad stays listed on it.
+		if externalID != "" {
+			listedJobID, err := claimListing(tx, sourceID, externalID, &crawlerRunID)
+			if err != nil {
+				return err
+			}
+			if listedJobID != 0 && listedJobID != jobPostID {
+				return nil
 			}
 		}
 		if err := tx.Table("meta_data").
@@ -412,8 +399,10 @@ var ErrNotCrawlerRun = errors.New("run is not a crawler run")
 
 // ReconcileStaleVacancies closes the open jobs of the named sources that
 // currentRunID did not see. The run must be a web crawler run (kind CRAWLER):
-// a newspaper upload session returns ErrNotCrawlerRun and closes nothing.
+// a newspaper upload session returns ErrNotCrawlerRun and closes nothing. It
+// must also still be RUNNING: a finished run returns ErrRunNotRunning.
 func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, sources []string) (int64, error) {
+	// Nothing to reconcile without a source; skip the database round trip
 	if len(sources) == 0 {
 		return 0, nil
 	}
@@ -427,6 +416,11 @@ func (r *Store) ReconcileStaleVacancies(ctx context.Context, currentRunID uint, 
 		}
 		if run.Kind != models.CrawlerRunKindCrawler {
 			return ErrNotCrawlerRun
+		}
+		// A finished run must not close anything: a late or repeated reconcile
+		// would close every job a newer run has stamped since.
+		if run.Status != "RUNNING" {
+			return fmt.Errorf("%w: run %d is %s", ErrRunNotRunning, currentRunID, run.Status)
 		}
 
 		var err error
@@ -463,7 +457,8 @@ func closeStaleVacanciesBySourceID(tx *gorm.DB, currentRunID uint, sourceID uint
 }
 
 // closeStale closes the open jobs that match sourceCond (with sourceArgs) and
-// are not stamped with currentRunID, and removes their LSH rows.
+// are not stamped with currentRunID, and removes their LSH rows and the ad
+// listings that point to them.
 func closeStale(tx *gorm.DB, currentRunID uint, sourceCond string, sourceArgs ...interface{}) (int64, error) {
 	now := time.Now()
 
@@ -472,6 +467,13 @@ func closeStale(tx *gorm.DB, currentRunID uint, sourceCond string, sourceArgs ..
 	stale := tx.Model(&models.JobMetaData{}).Select("job_post_id").Where(staleCond, staleArgs...)
 
 	if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.LshIndex{}).Error; err != nil {
+		return 0, err
+	}
+
+	// A closed job's ads are no longer listed, so an ad listed again later is
+	// saved as a new job. Must run before end_date is set, while the stale
+	// subquery still matches.
+	if err := tx.Where("job_post_id IN (?)", stale).Delete(&models.SourceListing{}).Error; err != nil {
 		return 0, err
 	}
 

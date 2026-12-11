@@ -8,7 +8,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"marketlens-go-backend/internal/models"
 	"marketlens-go-backend/internal/repositories"
+
+	"gorm.io/gorm"
 )
 
 // MaxSeenIDs caps the external ids in one MarkListingsSeen call. The crawler
@@ -48,7 +51,10 @@ func (e *SeenError) Unwrap() error { return e.Cause }
 // the listing pages of source. Ads the backend already holds as open jobs get
 // crawlerRunID, so reconciliation keeps them open without the crawler opening
 // them again; the rest are returned for the crawler to open and batch-save.
-// The run and source are checked the same way as for batch-save.
+// The run and source are checked the same way as for batch-save. Only a web
+// crawler run (kind CRAWLER) and a crawled source can check in: a newspaper
+// upload session must never stamp crawled jobs, and a newspaper source has no
+// ads to list.
 func (s *IngestionService) MarkListingsSeen(ctx context.Context, crawlerRunID uint, source string, externalIDs []string) (SeenResult, error) {
 	ids, err := cleanExternalIDs(externalIDs)
 	if err != nil {
@@ -58,15 +64,21 @@ func (s *IngestionService) MarkListingsSeen(ctx context.Context, crawlerRunID ui
 	if crawlerRunID == 0 {
 		return SeenResult{}, &SeenError{StatusCode: http.StatusBadRequest, Message: "crawler_run_id is required"}
 	}
-	if failure := s.checkCrawlerRun(ctx, crawlerRunID); failure != nil {
+	if failure := s.checkListingRun(ctx, crawlerRunID); failure != nil {
 		return SeenResult{}, &SeenError{StatusCode: failure.StatusCode, Message: failure.Error}
 	}
-	check := s.checkSource(ctx, source)
-	if check.failure != nil {
-		return SeenResult{}, &SeenError{StatusCode: check.failure.StatusCode, Message: check.failure.Error}
+	src, failure := s.lookupSource(ctx, RawJobInput{Source: source})
+	if failure != nil {
+		return SeenResult{}, &SeenError{StatusCode: failure.StatusCode, Message: failure.Error}
+	}
+	if src.Type == models.SourceTypeManual {
+		return SeenResult{}, &SeenError{
+			StatusCode: http.StatusUnprocessableEntity,
+			Message:    fmt.Sprintf("source %q is a manual source; only crawled sources can check in", source),
+		}
 	}
 
-	found, err := s.jobPosts.MarkListingsSeen(ctx, crawlerRunID, check.id, ids)
+	found, err := s.jobPosts.MarkListingsSeen(ctx, crawlerRunID, src.ID, ids)
 	if err != nil {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, repositories.ErrPermanentSaveFailure) {
@@ -86,6 +98,30 @@ func (s *IngestionService) MarkListingsSeen(ctx context.Context, crawlerRunID ui
 		}
 	}
 	return SeenResult{Known: len(known), UnknownIDs: unknown}, nil
+}
+
+// checkListingRun reports why a check-in for the run must be rejected, or nil
+// if the run exists, is RUNNING and is a web crawler run. It is
+// checkCrawlerRun plus the kind check, in one query, and answers with the same
+// messages: an unknown, finished or non-crawler run (e.g. a newspaper upload
+// session) is 422 so the crawler does not retry it; a lookup failure is 503 so
+// it does.
+func (s *IngestionService) checkListingRun(ctx context.Context, id uint) *FailedJob {
+	// GetUploadSession returns the run whatever its kind; the kind is checked here
+	run, err := s.crawlerRuns.GetUploadSession(ctx, id)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("crawler run %d does not exist", id)}
+	}
+	if err != nil {
+		return &FailedJob{StatusCode: http.StatusServiceUnavailable, Error: fmt.Sprintf("looking up crawler run %d: %v", id, err)}
+	}
+	if run.Status != "RUNNING" {
+		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("crawler run %d is not running (status %s)", id, run.Status)}
+	}
+	if run.Kind != models.CrawlerRunKindCrawler {
+		return &FailedJob{StatusCode: http.StatusUnprocessableEntity, Error: fmt.Sprintf("crawler run %d is not a web crawler run (kind %s)", id, run.Kind)}
+	}
+	return nil
 }
 
 // cleanExternalIDs trims each id the same way batch-save does, so both

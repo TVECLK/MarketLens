@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"marketlens-go-backend/internal/ingestion"
+	"marketlens-go-backend/internal/repositories"
 	"marketlens-go-backend/internal/service"
 	"net/http"
 

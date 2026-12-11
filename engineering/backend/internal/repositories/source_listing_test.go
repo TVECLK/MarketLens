@@ -13,7 +13,7 @@ import (
 )
 
 // Tests for the source_listing writes and reads made by batch-save:
-// RestampListedJob, and the listing rows SaveOneJob and UpdateDuplicateJob
+// RestampListedJob, and the listing rows SaveListedJob and UpdateListedDuplicateJob
 // record when given an external id.
 
 func seedListing(t *testing.T, db *gorm.DB, sourceID uint, externalID string, jobPostID uint) {
@@ -91,7 +91,7 @@ func TestStore_RestampListedJob(t *testing.T) {
 	}
 }
 
-// ---------- SaveOneJob listing ----------
+// ---------- SaveListedJob listing ----------
 
 func TestStore_SaveOneJob_RecordsListing(t *testing.T) {
 	tests := []struct {
@@ -121,7 +121,7 @@ func TestStore_SaveOneJob_RecordsListing(t *testing.T) {
 			}
 
 			job := newJobToSave("Engineer")
-			if err := store.SaveOneJob(context.Background(), job, nil, tt.externalID); err != nil {
+			if err := store.SaveListedJob(context.Background(), job, nil, tt.externalID); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
@@ -136,7 +136,7 @@ func TestStore_SaveOneJob_RecordsListing(t *testing.T) {
 	}
 }
 
-// ---------- UpdateDuplicateJob listing ----------
+// ---------- UpdateListedDuplicateJob listing ----------
 
 func TestStore_UpdateDuplicateJob_RecordsListing(t *testing.T) {
 	db := testutil.SetupTestDB(t)
@@ -149,7 +149,7 @@ func TestStore_UpdateDuplicateJob_RecordsListing(t *testing.T) {
 	// The matched job came from TopJobs; the ad merged into it is on Ikman.
 	jobID := seedActiveJob(t, db, "matched", 1, &jobSourceID, &oldRunID)
 
-	if err := store.UpdateDuplicateJob(context.Background(), jobID, newRunID, adSourceID, "ikman-ad"); err != nil {
+	if err := store.UpdateListedDuplicateJob(context.Background(), jobID, newRunID, adSourceID, "ikman-ad"); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -161,7 +161,7 @@ func TestStore_UpdateDuplicateJob_RecordsListing(t *testing.T) {
 	}
 
 	// A second merge of the same ad is harmless: still one row.
-	if err := store.UpdateDuplicateJob(context.Background(), jobID, newRunID, adSourceID, "ikman-ad"); err != nil {
+	if err := store.UpdateListedDuplicateJob(context.Background(), jobID, newRunID, adSourceID, "ikman-ad"); err != nil {
 		t.Fatalf("unexpected error on repeat: %v", err)
 	}
 	if n := countRows(t, db, &models.SourceListing{}, ""); n != 1 {
@@ -272,7 +272,7 @@ func newListedJobToSave(role string, crawlerRunID uint) *models.JobPost {
 }
 
 // Two requests for one ad can both miss RestampListedJob before either
-// commits. The later SaveOneJob must then find the earlier one's job rather
+// commits. The later SaveListedJob must then find the earlier one's job rather
 // than insert a second.
 func TestStore_SaveOneJob_AdAlreadyListedIsNotSavedAgain(t *testing.T) {
 	db := testutil.SetupTestDB(t)
@@ -283,11 +283,11 @@ func TestStore_SaveOneJob_AdAlreadyListedIsNotSavedAgain(t *testing.T) {
 	secondRunID := seedCrawlerRun(t, db)
 
 	first := newListedJobToSave("Engineer", firstRunID)
-	if err := store.SaveOneJob(context.Background(), first, nil, "ad-1"); err != nil {
+	if err := store.SaveListedJob(context.Background(), first, nil, "ad-1"); err != nil {
 		t.Fatalf("first save: %v", err)
 	}
 	second := newListedJobToSave("Engineer", secondRunID)
-	if err := store.SaveOneJob(context.Background(), second, nil, "ad-1"); err != nil {
+	if err := store.SaveListedJob(context.Background(), second, nil, "ad-1"); err != nil {
 		t.Fatalf("second save: %v", err)
 	}
 
@@ -323,7 +323,7 @@ func TestStore_SaveOneJob_ConcurrentSavesOfOneAdInsertOneJob(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			errs <- store.SaveOneJob(context.Background(), newListedJobToSave("Engineer", runID), nil, "ad-1")
+			errs <- store.SaveListedJob(context.Background(), newListedJobToSave("Engineer", runID), nil, "ad-1")
 		}()
 	}
 	close(start)
@@ -377,7 +377,7 @@ func TestStore_UpdateDuplicateJob_AdListedOnAnotherOpenJob(t *testing.T) {
 				endJob(t, db, listedID)
 			}
 
-			if err := store.UpdateDuplicateJob(context.Background(), matchedID, newRunID, sourceID, "ad-1"); err != nil {
+			if err := store.UpdateListedDuplicateJob(context.Background(), matchedID, newRunID, sourceID, "ad-1"); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 

@@ -151,6 +151,41 @@ func TestProcessBatch_ExternalID_MergedAdIsListedOnMatchedJob(t *testing.T) {
 	}
 }
 
+// A crawled ad that matches a newspaper's job does not take it over (see
+// shouldRestamp), so it is not listed as that job either: otherwise every
+// check-in would stamp the newspaper's job with the crawler's run.
+func TestProcessBatch_ExternalID_NotListedOnAnotherSourcesProtectedJob(t *testing.T) {
+	const (
+		storedRun   = 100
+		incomingRun = 200
+	)
+	db := setupDB(t)
+	if err := db.Create(&models.Source{Name: "Daily News", Type: models.SourceTypeManual, IsActive: true}).Error; err != nil {
+		t.Fatalf("seed source: %v", err)
+	}
+	stored := seedSourceJob(t, db, sourceIDOf(t, db, "Daily News"), storedRun)
+
+	svc := newIngestionService(t, db, func(string) string {
+		t.Error("the LLM was called for a duplicate")
+		return "{}"
+	})
+	ad := withExternalID(ceylonJob, "dup", "ceylon-backend-77", incomingRun)
+	if failed := svc.ProcessBatch(context.Background(), []ingestion.RawJobInput{ad}); len(failed) != 0 {
+		t.Fatalf("ProcessBatch failed: %+v", failed)
+	}
+
+	if listings := listingsBySourceName(t, db, "Ikman"); len(listings) != 0 {
+		t.Errorf("expected the ad not to be listed, got %v", listings)
+	}
+	var meta models.JobMetaData
+	if err := db.Where("job_post_id = ?", stored).First(&meta).Error; err != nil {
+		t.Fatalf("load job: %v", err)
+	}
+	if meta.CrawlerRunID == nil || *meta.CrawlerRunID != storedRun {
+		t.Errorf("the newspaper's job has run %v, want %d: it must be left alone", meta.CrawlerRunID, storedRun)
+	}
+}
+
 func TestProcessBatch_ExternalID_TooLongIs400(t *testing.T) {
 	db := setupDB(t)
 	svc := newIngestionService(t, db, extractionResponder(validExtractionJSON))
