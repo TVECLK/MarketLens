@@ -156,7 +156,7 @@ func TestStore_CreateSource_RestoreKeepsJobsLinked(t *testing.T) {
 	id := seedSourceOf(t, db, "Daily News", models.SourceTypeManual, true)
 	runID := seedCrawlerRun(t, db)
 	jobID := seedActiveJob(t, db, "old job", 1, &id, &runID, "bucket_a")
-	if err := store.Sources().Delete(ctx, id); err != nil {
+	if err := store.DeleteSource(ctx, id); err != nil {
 		t.Fatalf("failed to delete source: %v", err)
 	}
 
@@ -174,18 +174,20 @@ func TestStore_CreateSource_RestoreKeepsJobsLinked(t *testing.T) {
 	}
 }
 
-// Delete (generic soft delete)
+// DeleteSource (soft delete + mark inactive)
 
-func TestStore_Sources_Delete(t *testing.T) {
+func TestStore_DeleteSource(t *testing.T) {
 	tests := []struct {
 		name    string
+		active  bool
 		missing bool // delete an id that was never created
 		twice   bool // delete the same source a second time
 		wantErr error
 	}{
-		{name: "soft-deletes a source"},
-		{name: "unknown id is not found", missing: true, wantErr: gorm.ErrRecordNotFound},
-		{name: "already deleted is not found", twice: true, wantErr: gorm.ErrRecordNotFound},
+		{name: "soft-deletes an active source and marks it inactive", active: true},
+		{name: "soft-deletes an already inactive source", active: false},
+		{name: "unknown id is not found", active: true, missing: true, wantErr: gorm.ErrRecordNotFound},
+		{name: "already deleted is not found", active: true, twice: true, wantErr: gorm.ErrRecordNotFound},
 	}
 
 	for _, tt := range tests {
@@ -194,18 +196,18 @@ func TestStore_Sources_Delete(t *testing.T) {
 			store := repositories.NewStore(db)
 			ctx := context.Background()
 
-			id := seedSource(t, db, "Rooster")
+			id := seedSourceOf(t, db, "Rooster", models.SourceTypeManual, tt.active)
 			target := id
 			if tt.missing {
 				target = 9999
 			}
 			if tt.twice {
-				if err := store.Sources().Delete(ctx, id); err != nil {
+				if err := store.DeleteSource(ctx, id); err != nil {
 					t.Fatalf("first delete failed: %v", err)
 				}
 			}
 
-			err := store.Sources().Delete(ctx, target)
+			err := store.DeleteSource(ctx, target)
 			if tt.wantErr != nil {
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("expected error %v, got %v", tt.wantErr, err)
@@ -216,8 +218,12 @@ func TestStore_Sources_Delete(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			if !loadSourceUnscoped(t, db, id).DeletedAt.Valid {
+			saved := loadSourceUnscoped(t, db, id)
+			if !saved.DeletedAt.Valid {
 				t.Error("expected deleted_at to be set")
+			}
+			if saved.IsActive {
+				t.Error("expected is_active=false after delete")
 			}
 
 			// Hidden from every normal lookup.
