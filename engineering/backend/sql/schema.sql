@@ -301,11 +301,30 @@ CREATE TABLE IF NOT EXISTS lsh_index (
 );
 
 -- -----------------------------------------------------------------------------
+-- Source listings: which site ads the backend already has
+-- -----------------------------------------------------------------------------
+
+-- One row per ad on a source site (e.g. an ikman ad slug or a topjobs job
+-- number), pointing at the job it was saved as or merged into. Several ads can
+-- point at one job. Rows are inserted by batch-save and deleted by
+-- reconciliation when their job closes, so the table holds only live ads.
+CREATE TABLE IF NOT EXISTS source_listing (
+    source_id   INT    NOT NULL REFERENCES source(id)   ON DELETE CASCADE,
+    external_id TEXT   NOT NULL,
+    job_post_id BIGINT NOT NULL REFERENCES job_post(id) ON DELETE CASCADE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (source_id, external_id)
+);
+
+-- -----------------------------------------------------------------------------
 -- Indexes
 -- -----------------------------------------------------------------------------
 
 CREATE INDEX IF NOT EXISTS idx_lsh_index_job_post_id
     ON lsh_index (job_post_id);
+
+CREATE INDEX IF NOT EXISTS idx_source_listing_job_post_id
+    ON source_listing (job_post_id);
 
 CREATE INDEX IF NOT EXISTS idx_job_post_skills_skill_id
     ON job_post_skills (skill_id);

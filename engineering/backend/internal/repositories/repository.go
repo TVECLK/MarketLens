@@ -26,6 +26,10 @@ func exclusiveUpperBound(toDate time.Time) time.Time {
 // identical save will fail the same way every time.
 var ErrPermanentSaveFailure = errors.New("permanent save failure")
 
+// ErrRunNotRunning marks a request for a crawler run that has already
+// finished (COMPLETED or FAILED), so it can no longer act for that run.
+var ErrRunNotRunning = errors.New("crawler run is not running")
+
 // IsTransientDBError reports whether err is a database failure that a
 // later retry can be expected to cure, as surfaced by gorm's postgres
 // driver (jackc/pgx) via *pgconn.PgError.Code (SQLSTATE): connection

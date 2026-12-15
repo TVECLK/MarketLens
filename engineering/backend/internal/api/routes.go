@@ -66,6 +66,7 @@ func RegisterRoutes(r *gin.Engine, h *Handler, verifier *auth.Verifier) {
 			// batch-save answers only after ingestion has finished, which can take
 			// longer than the server's write timeout, so that route is exempt.
 			ingestionRoutes.POST("/jobs/batch-save", auth.RequireScope("crawler:batch-save"), liftWriteDeadline(), h.BatchSaveJobsHandler)
+			ingestionRoutes.POST("/jobs/seen", auth.RequireScope("crawler:seen"), h.MarkListingsSeenHandler)
 			ingestionRoutes.POST("/jobs/reconcile", auth.RequireScope("crawler:reconcile"), h.ReconcileStaleVacanciesHandler)
 			ingestionRoutes.GET("/sources", auth.RequireScope("crawler:sources"), h.CrawlerListSourcesHandler)
 		}

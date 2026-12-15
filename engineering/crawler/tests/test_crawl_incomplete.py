@@ -186,6 +186,17 @@ async def test_rooster_clean_crawl_succeeds_and_saves_jobs():
     )
 
 
+async def test_rooster_jobs_are_saved_with_their_rooster_id():
+    jobs = [rooster_job(1, id=520240), rooster_job(2)]
+    client = make_client([rooster_page(2, jobs), rooster_page(2, jobs)])
+
+    await crawl_rooster(client)
+
+    saved = [job["external_id"] for batch in client.batches for job in batch]
+    # A job without an id is still saved, as before, just without one
+    assert saved == ["520240", None]
+
+
 async def test_rooster_site_down_fails_instead_of_succeeding_with_zero_jobs():
     client = make_client([httpx.ConnectError("site down")])
 

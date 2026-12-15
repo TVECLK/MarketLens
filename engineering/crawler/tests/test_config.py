@@ -55,6 +55,30 @@ def test_a_password_is_kept_exactly_as_written(load_config):
     assert load_config(SMTP_PASSWORD=" secret \n").SMTP_PASSWORD == " secret \n"
 
 
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_checkin_chunk_size_means_500(load_config, blank):
+    assert load_config(CHECKIN_CHUNK_SIZE=blank).CHECKIN_CHUNK_SIZE == 500
+
+
+@pytest.mark.parametrize("size, expected", [("1", 1), (" 250 ", 250), ("1000", 1000)])
+def test_a_valid_checkin_chunk_size_is_used(load_config, size, expected):
+    assert load_config(CHECKIN_CHUNK_SIZE=size).CHECKIN_CHUNK_SIZE == expected
+
+
+@pytest.mark.parametrize("size", ["0", "-5", "1001", "abc", "2.5"])
+def test_an_invalid_checkin_chunk_size_fails_the_import(load_config, size):
+    with pytest.raises(ValueError, match=f"CHECKIN_CHUNK_SIZE must be .*'{size}'"):
+        load_config(CHECKIN_CHUNK_SIZE=size)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("", False), ("false", False), ("no", False), ("true", True), (" TRUE ", True)],
+)
+def test_force_full_crawl_is_on_only_for_true(load_config, value, expected):
+    assert load_config(FORCE_FULL_CRAWL=value).FORCE_FULL_CRAWL is expected
+
+
 def test_the_name_and_the_dashboard_url_fall_back_when_they_are_blank(load_config):
     loaded = load_config(APP_NAME="  ", DASHBOARD_URL=" ")
 

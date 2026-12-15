@@ -1,24 +1,46 @@
 import asyncio
 import httpx
 import logging
+import random
 
-from contextlib import aclosing
-from typing import AsyncIterator
+from typing import AsyncIterator, List, Optional, Tuple
 from bs4 import BeautifulSoup
-from .base_crawler import BaseJobCrawler, CrawlResult
+from .base_crawler import BaseJobCrawler, CrawlResult, DiscoveredAd
 from .source_names import XPRESSJOBS
+from models import RawJobInput
 from utils import ThunderAuth
 from parsers import XpressJobsParser
 
 logger = logging.getLogger(__name__)
 
+LIST_URL = (
+    "https://xpress.jobs/api/jobs/searchJobs?page={}&pageSize=20&keyword=&locations="
+    "&sectors=&jobTypes=&careerLevels=&sortBy=SortedCreateDate+DESC&byCVLess=false"
+    "&byWalkIn=false"
+)
+DETAILS_URL = "https://xpress.jobs/api/jobs/publishedJob?jobId={}"
+# Seconds to wait after each listing page and each job's details, to go easy
+# on the site: a random time in this range, so the requests don't come at a
+# fixed rhythm
+MIN_DELAY_SECONDS = 1
+MAX_DELAY_SECONDS = 10
+
+
+async def _pause() -> None:
+    await asyncio.sleep(random.uniform(MIN_DELAY_SECONDS, MAX_DELAY_SECONDS))
+
 
 class XpressJobsCrawler(BaseJobCrawler):
+    """Incremental: discover pages through the search API, and fetch_details
+    calls the details API only for the jobs the backend does not have yet."""
+
     SOURCE_NAME = XPRESSJOBS
 
     def __init__(self):
         super().__init__()
         self._parser = XpressJobsParser(self.SOURCE_NAME)
+        # Set by crawl_jobs: discover and fetch_details call the site with it
+        self._client: Optional[httpx.AsyncClient] = None
 
     def _clean_html(self, html_content):
         if not html_content:
@@ -26,11 +48,11 @@ class XpressJobsCrawler(BaseJobCrawler):
         soup = BeautifulSoup(html_content, "html.parser")
         return soup.get_text(separator=" ").strip()
 
-    async def _fetch_job_details(self, async_client: httpx.AsyncClient, job_id):
-        url = f"https://xpress.jobs/api/jobs/publishedJob?jobId={job_id}"
+    async def _fetch_job_details(self, job_id):
+        url = DETAILS_URL.format(job_id)
 
         try:
-            response = await async_client.get(url)
+            response = await self._client.get(url)
             response.raise_for_status()
 
             if response.status_code != 200:
@@ -64,19 +86,29 @@ class XpressJobsCrawler(BaseJobCrawler):
             logger.warning(f"Unexpected response structure for job {job_id}: {e}")
             return None
 
-    # Yields each job as soon as its details are fetched, so the caller can send
-    # batches to the backend while crawling continues instead of at the end.
-    async def _iter_jobs(self, async_client: httpx.AsyncClient) -> AsyncIterator[dict]:
+    async def crawl_jobs(
+        self,
+        crawler_run_id: int,
+        async_client: httpx.AsyncClient,
+        thunder_auth: ThunderAuth,
+    ) -> CrawlResult:
+        # The site is called with the same client as the backend, as before
+        self._client = async_client
+        try:
+            return await super().crawl_jobs(crawler_run_id, async_client, thunder_auth)
+        finally:
+            self._client = None
+
+    # Pages through the search results until an empty page. A page that fails
+    # ends the paging, since the pages after it can't be told apart from the end
+    async def discover(self) -> AsyncIterator[DiscoveredAd]:
         page = 1
 
         while True:
             logger.info(f"XpressJobs: --- Fetching page {page} ---")
 
-            # Build the URL with the current page
-            list_url = f"https://xpress.jobs/api/jobs/searchJobs?page={page}&pageSize=20&keyword=&locations=&sectors=&jobTypes=&careerLevels=&sortBy=SortedCreateDate+DESC&byCVLess=false&byWalkIn=false"
-
             try:
-                response = await async_client.get(list_url, timeout=10)
+                response = await self._client.get(LIST_URL.format(page), timeout=10)
                 # An error status (e.g. a 429 or 503 with an empty JSON body) must
                 # not be mistaken for the last page
                 response.raise_for_status()
@@ -87,12 +119,10 @@ class XpressJobsCrawler(BaseJobCrawler):
                 self._mark_page_failure(f"XpressJobs: Error fetching page {page}: {e}")
                 break
 
-            # Break the loop if the list is empty
             if not jobs_list:
                 logger.info("XpressJobs: No more jobs found. Finishing.")
                 break
 
-            # Process each job on the current page
             for i, job_summary in enumerate(jobs_list, start=1):
                 # One malformed entry is one failed job; it must not end the
                 # whole crawl with a KeyError
@@ -107,42 +137,36 @@ class XpressJobsCrawler(BaseJobCrawler):
                     self._count_jobs(failed=1)
                     continue
 
-                logger.info(
-                    f"XpressJobs: Processing job {i}/{len(jobs_list)} on page {page} "
-                    f"({job_id}): {job_summary.get('jobTitle')}"
+                yield DiscoveredAd(
+                    external_id=str(job_id),
+                    data={"job_id": job_id, "title": job_summary.get("jobTitle")},
                 )
 
-                details = await self._fetch_job_details(async_client, job_id)
-                if details:
-                    self._count_jobs()
-                    yield details
-                else:
-                    self._count_jobs(failed=1)
-
-                await asyncio.sleep(10)
-
-            # Move to next page
             page += 1
+            await _pause()
 
-            await asyncio.sleep(10)
+    # Calls the details API for each new job, one at a time as before
+    async def fetch_details(
+        self, ads: List[DiscoveredAd], crawler_run_id: int
+    ) -> AsyncIterator[Tuple[DiscoveredAd, dict]]:
+        total = len(ads)
+        logger.info(f"XpressJobs: Fetching the details of {total} new jobs.")
 
-    async def crawl_jobs(
-        self,
-        crawler_run_id: int,
-        async_client: httpx.AsyncClient,
-        thunder_auth: ThunderAuth,
-    ) -> CrawlResult:
-
-        logger.info("XpressJobs: Xpress jobs crawl started.")
-
-        async with aclosing(self._iter_jobs(async_client)) as jobs:
-            usable_jobs = await self._save_stream(
-                jobs,
-                lambda job: self._parser.parse_rule_based_fields(job, crawler_run_id),
-                async_client,
-                thunder_auth,
+        for i, ad in enumerate(ads, start=1):
+            logger.info(
+                f"XpressJobs: Processing job {i}/{total} "
+                f"({ad.external_id}): {ad.data['title']}"
             )
+            details = await self._fetch_job_details(ad.data["job_id"])
+            if details:
+                self._count_jobs()
+                yield ad, details
+            else:
+                self._count_jobs(failed=1)
 
-        result = self._finish_crawl(usable_jobs)
-        logger.info("XpressJobs: Xpress jobs crawl pass concluded.")
-        return result
+            await _pause()
+
+    def parse_details(
+        self, ad: DiscoveredAd, item: dict, crawler_run_id: int
+    ) -> RawJobInput:
+        return self._parser.parse_rule_based_fields(item, crawler_run_id)

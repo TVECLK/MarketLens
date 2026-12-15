@@ -33,6 +33,40 @@ RUN_CRAWLERS_CONCURRENTLY = (
 MAX_JOB_FAILURE_RATIO = float(os.getenv("MAX_JOB_FAILURE_RATIO") or "0.2")
 MIN_JOBS_FOR_FAILURE = int(os.getenv("MIN_JOBS_FOR_FAILURE") or "20")
 
+
+# Incremental crawling: the backend accepts at most this many ad ids in one
+# check-in (MaxSeenIDs in the backend's ingestion/seen.go)
+MAX_CHECKIN_CHUNK_SIZE = 1000
+
+
+def _parse_checkin_chunk_size(value):
+    """500 for an empty value. Raises for anything that is not a whole number from 1
+    to MAX_CHECKIN_CHUNK_SIZE: a larger chunk is rejected by the backend, which would
+    leave every crawl incomplete."""
+    value = (value or "").strip()
+    if not value:
+        return 500
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if not 1 <= size <= MAX_CHECKIN_CHUNK_SIZE:
+        raise ValueError(
+            f"CHECKIN_CHUNK_SIZE must be a number from 1 to {MAX_CHECKIN_CHUNK_SIZE}, "
+            f"got '{value}'"
+        )
+    return size
+
+
+# How many ad ids a crawler sends in one check-in. Check-in starts while the
+# listing pages are still being read, once this many ids have built up.
+CHECKIN_CHUNK_SIZE = _parse_checkin_chunk_size(os.getenv("CHECKIN_CHUNK_SIZE"))
+
+# true skips the check-in and opens every listed ad, as before incremental
+# crawling. It checks that every listed ad is stored, but does not update ads the
+# backend already has: batch-save keeps their stored copy.
+FORCE_FULL_CRAWL = _getenv("FORCE_FULL_CRAWL", "false").lower() == "true"
+
 THUNDER_BASE_URL = os.getenv("THUNDER_BASE_URL")
 THUNDER_CLIENT_ID = os.getenv("THUNDER_CLIENT_ID")
 THUNDER_CLIENT_SECRET = os.getenv("THUNDER_CLIENT_SECRET")
