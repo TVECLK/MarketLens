@@ -77,11 +77,11 @@ func (s *SourceService) CreateSource(ctx context.Context, name, sourceType strin
 	return source, nil
 }
 
-// DeleteSource soft-deletes a source. Its jobs keep their link to it, and
+// DeleteSource soft-deletes a source and sets it inactive. Its jobs keep their link to it, and
 // creating a source with the same name later restores it. A missing or
 // already-deleted source is gorm.ErrRecordNotFound.
 func (s *SourceService) DeleteSource(ctx context.Context, id uint) error {
-	return s.store.Sources().Delete(ctx, id)
+	return s.store.DeleteSource(ctx, id)
 }
 
 func (s *SourceService) RenameSource(ctx context.Context, id uint, name string) (models.Source, error) {
