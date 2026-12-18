@@ -533,7 +533,7 @@ func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInp
 
 	workMode := normalizeWorkMode(extracted.WorkMode)
 	country := normalizeCountry(extracted.MetaData.Country)
-	jobScope := normalizeJobScope(extracted.MetaData.JobScope)
+	jobScope := normalizeJobScope(extracted.MetaData.JobScope, country)
 
 	var geoData *models.GeoData
 	if province := strings.TrimSpace(extracted.MetaData.GeoData.Province); province != "" && jobScope == models.JobScopeLocal {
@@ -607,13 +607,18 @@ func normalizeCountry(raw string) string {
 }
 
 // normalizeJobScope lower-cases and trims the LLM's job_scope and accepts only
-// local or foreign. Anything else falls back to local: an invalid enum value
-// would fail the insert, and the retries would each rerun the LLM extraction
-// for nothing.
-func normalizeJobScope(raw string) models.JobScope {
+// local or foreign. When it is anything else, the scope is decided from the
+// already-normalized country: a named country other than Sri Lanka is foreign,
+// and Sri Lanka, "Not specified" or an empty country is local. The result is
+// always a valid enum value, because an invalid one would fail the insert, and
+// the retries would each rerun the LLM extraction for nothing.
+func normalizeJobScope(raw, country string) models.JobScope {
 	switch s := models.JobScope(strings.ToLower(strings.TrimSpace(raw))); s {
 	case models.JobScopeLocal, models.JobScopeForeign:
 		return s
+	}
+	if c := strings.TrimSpace(country); c != "" && !strings.EqualFold(c, models.CountryNotSpecified) && !strings.EqualFold(c, "Sri Lanka") {
+		return models.JobScopeForeign
 	}
 	return models.JobScopeLocal
 }
