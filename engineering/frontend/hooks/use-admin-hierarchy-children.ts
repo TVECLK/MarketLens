@@ -45,3 +45,28 @@ export function useAdminHierarchyChildren(hierarchyId: HierarchyId, parentLevelI
     },
   });
 }
+
+/**
+ * Like useAdminHierarchyChildren, for a parent that may not be chosen yet (a cascade of dropdowns):
+ * nothing is requested until `parentId` is set, and `data` is undefined until then.
+ */
+export function useOptionalAdminHierarchyChildren(hierarchyId: HierarchyId, parentLevelIndex: number, parentId: number | null) {
+  const { queryKey, url, listField } = adminChildrenRequest(hierarchyId, parentLevelIndex, parentId ?? 0);
+  return useQuery<HierarchyRow[]>({
+    queryKey,
+    enabled: parentId !== null,
+    queryFn: async ({ signal }) => {
+      const data = await fetchJson<Record<string, { id: number; name: string; code: string }[] | null>>(url, {
+        signal,
+        errorMessage: "Failed to load child items",
+      });
+      return (data[listField] ?? []).map((item) => ({
+        id: item.id,
+        name: item.name,
+        code: item.code,
+        parentId,
+        parentLabel: null,
+      }));
+    },
+  });
+}

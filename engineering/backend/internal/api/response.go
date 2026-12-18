@@ -133,7 +133,8 @@ func isTransientDBFailure(err error) bool {
 
 // respondRepoError maps a repository/service error to the right HTTP
 // status: a missing row (gorm.ErrRecordNotFound) is a 404, a rejected
-// business rule (service.ErrValidation) is a 400, a unique or foreign key
+// business rule (service.ErrValidation) is a 400, a duplicate occupation group
+// is a 409, a unique or foreign key
 // violation (duplicate name, deleting a row that is still referenced) is a
 // 409, a transient database failure (a retryable Postgres error or a lost connection) is a 503 so the client may retry, and
 // anything else is an unexpected server error (logged, 500).
@@ -144,6 +145,10 @@ func respondRepoError(c *gin.Context, publicMessage string, err error) {
 	}
 	if errors.Is(err, service.ErrValidation) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, service.ErrDuplicateOccupationGroup) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
 	var pgErr *pgconn.PgError

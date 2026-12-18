@@ -26,6 +26,7 @@ func TestRespondRepoError_Status(t *testing.T) {
 	}{
 		{"missing row", gorm.ErrRecordNotFound, http.StatusNotFound},
 		{"validation", service.ValidationErrorf("bad"), http.StatusBadRequest},
+		{"duplicate occupation group", fmt.Errorf("create: %w", service.ErrDuplicateOccupationGroup), http.StatusConflict},
 		{"unique violation", &pgconn.PgError{Code: "23505"}, http.StatusConflict},
 		{"foreign key violation", &pgconn.PgError{Code: "23503"}, http.StatusConflict},
 		{"transient db error", &pgconn.PgError{Code: "40001"}, http.StatusServiceUnavailable},

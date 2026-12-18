@@ -179,6 +179,16 @@ CREATE TABLE IF NOT EXISTS occupation_group (
     deleted_at      TIMESTAMPTZ
 );
 
+-- Job roles seen in crawled ads that have no matching occupation_group yet.
+-- Temporary: a row is deleted when an admin adds it to occupation_group or
+-- rejects it, so there is no deleted_at and no status.
+CREATE TABLE IF NOT EXISTS occupation_suggestion (
+    id          SERIAL PRIMARY KEY,
+    name        VARCHAR(255) NOT NULL,
+    created_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
 -- -----------------------------------------------------------------------------
 -- Industry hierarchy (sector -> division -> group -> class -> subclass)
 -- -----------------------------------------------------------------------------
@@ -332,6 +342,11 @@ CREATE INDEX IF NOT EXISTS idx_job_post_skills_skill_id
 CREATE INDEX IF NOT EXISTS idx_metadata_snapshot_reconcile
     ON meta_data (crawler_run_id, end_date)
     WHERE end_date IS NULL;
+
+-- One suggestion per role, ignoring case and surrounding whitespace, so
+-- concurrent crawl batches can upsert with ON CONFLICT DO NOTHING.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_occupation_suggestion_name
+    ON occupation_suggestion (lower(btrim(name)));
 
 CREATE INDEX IF NOT EXISTS idx_metadata_posted_at ON meta_data (posted_at);
 CREATE INDEX IF NOT EXISTS idx_metadata_occgroup_posted_at ON meta_data (occupation_group_id, posted_at);

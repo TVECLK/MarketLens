@@ -495,6 +495,9 @@ type createOccupationGroupInput struct {
 	UnitGroupID uint   `json:"unit_group_id" binding:"required"`
 	Name        string `json:"name" binding:"required,max=255"`
 	Code        string `json:"code" binding:"required,max=50"`
+	// SuggestionID is optional. When set, the suggestion it names is deleted
+	// in the same transaction that creates the group.
+	SuggestionID *uint `json:"suggestion_id"`
 }
 
 type updateOccupationGroupInput struct {
@@ -518,7 +521,7 @@ func (h *Handler) CreateOccupationGroupHandler(c *gin.Context) {
 		return
 	}
 	item := models.OccupationGroup{UnitGroupID: in.UnitGroupID, Name: in.Name, Code: in.Code}
-	if err := h.OccupationGroups.Create(c.Request.Context(), &item); err != nil {
+	if err := h.OccupationSuggestions.CreateOccupationGroup(c.Request.Context(), &item, in.SuggestionID); err != nil {
 		respondRepoError(c, "Failed to create occupation group", err)
 		return
 	}

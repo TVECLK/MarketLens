@@ -8,8 +8,10 @@ import (
 	"log"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"marketlens-go-backend/internal/llm"
+	"marketlens-go-backend/internal/service"
 )
 
 // ErrTransientExtractionFailure marks a failure in the extract/classify
@@ -111,6 +113,56 @@ func AskToPick(ctx context.Context, client *llm.Client, jobText string, options 
 	return 0, nil
 }
 
+type pickOrSuggestResult struct {
+	ID       uint   `json:"id"`
+	RoleName string `json:"role_name"`
+}
+
+// cleanRoleName tidies a role name the LLM proposed: surrounding and repeated
+// whitespace collapsed. It returns "" for a name that cannot be saved as a
+// suggestion (blank, or longer than the suggestion's name column).
+func cleanRoleName(raw string) string {
+	name := strings.Join(strings.Fields(raw), " ")
+	if utf8.RuneCountInString(name) > service.MaxOccupationSuggestionNameLen {
+		return ""
+	}
+	return name
+}
+
+// AskToPickOrSuggest is AskToPick for a level where "none of these" is an
+// acceptable answer. It returns the chosen id, or, when the LLM declines every
+// option, id 0 and the role name it proposed (roleName is "" if it proposed
+// none or an unusable one). Unlike AskToPick it calls the LLM even with no
+// options, because the name is still wanted.
+//
+// An id that was not among the options is a hallucination: it returns (0, "")
+// and no name, because the LLM did not actually say "none of these".
+func AskToPickOrSuggest(ctx context.Context, client *llm.Client, jobText string, options []Option, levelName string) (id uint, roleName string, err error) {
+	prompt := buildPickOrSuggestPrompt(jobText, options, levelName)
+
+	content, err := client.Chat(ctx, prompt)
+	if err != nil {
+		return 0, "", wrapLLMErr(err)
+	}
+
+	var result pickOrSuggestResult
+	if err := json.Unmarshal([]byte(stripJSONFences(content)), &result); err != nil {
+		return 0, "", fmt.Errorf("%w: parsing chosen id from llm content: %v", ErrTransientExtractionFailure, err)
+	}
+
+	if result.ID != 0 {
+		for _, o := range options {
+			if o.ID == result.ID {
+				return result.ID, "", nil
+			}
+		}
+		log.Printf("llm returned id %d for %q, which was not among the %d offered options — treating as no match", result.ID, levelName, len(options))
+		return 0, "", nil
+	}
+
+	return 0, cleanRoleName(result.RoleName), nil
+}
+
 // LevelFetcher fetches the option list for one hierarchy level, given
 // the id chosen at the previous level.
 type LevelFetcher func(parentID uint) ([]Option, error)
@@ -119,27 +171,61 @@ type LevelFetcher func(parentID uint) ([]Option, error)
 type Level struct {
 	Name  string
 	Fetch LevelFetcher
+	// SuggestName lets the LLM answer "none of these" with a name for the
+	// role (see AskToPickOrSuggest) instead of being pushed to the closest
+	// option. Only the last level of the occupation walk sets it.
+	SuggestName bool
+}
+
+// WalkResult is where a classification walk ended.
+type WalkResult struct {
+	// ID is the id picked at the last level, 0 if the walk did not get there.
+	ID uint
+	// StoppedAt is the name of the level the walk stopped at, "" if it
+	// completed.
+	StoppedAt string
+	// ParentID is the id picked at the level before StoppedAt (0 when the
+	// walk stopped at the first level).
+	ParentID uint
+	// SuggestedName is the role the LLM proposed when it declined every
+	// option at a level with SuggestName set. It is "" otherwise.
+	SuggestedName string
 }
 
 // Walk asks the LLM to pick one option at each level in order, feeding
 // the chosen id into the next level's Fetch. Stops early and returns 0
 // the moment a level has no options or the LLM doesn't pick one.
 func Walk(ctx context.Context, client *llm.Client, jobText string, levels []Level) (uint, error) {
+	res, err := WalkDetailed(ctx, client, jobText, levels)
+	return res.ID, err
+}
+
+// WalkDetailed is Walk, but also reports where the walk stopped and, at a
+// level with SuggestName set, the role name the LLM proposed.
+func WalkDetailed(ctx context.Context, client *llm.Client, jobText string, levels []Level) (WalkResult, error) {
 	var parentID uint
 	for _, level := range levels {
 		options, err := level.Fetch(parentID)
 		if err != nil {
-			return 0, fmt.Errorf("%w: fetching %s options: %v", ErrTransientExtractionFailure, level.Name, err)
+			return WalkResult{}, fmt.Errorf("%w: fetching %s options: %v", ErrTransientExtractionFailure, level.Name, err)
 		}
 
-		id, err := AskToPick(ctx, client, jobText, options, level.Name)
+		var (
+			id   uint
+			name string
+		)
+		if level.SuggestName {
+			id, name, err = AskToPickOrSuggest(ctx, client, jobText, options, level.Name)
+		} else {
+			id, err = AskToPick(ctx, client, jobText, options, level.Name)
+		}
 		if err != nil {
-			return 0, fmt.Errorf("asking LLM to pick %s: %w", level.Name, err)
+			return WalkResult{}, fmt.Errorf("asking LLM to pick %s: %w", level.Name, err)
 		}
 		if id == 0 {
-			return 0, nil
+			return WalkResult{StoppedAt: level.Name, ParentID: parentID, SuggestedName: name}, nil
 		}
 		parentID = id
 	}
-	return parentID, nil
+	return WalkResult{ID: parentID}, nil
 }

@@ -51,6 +51,31 @@ var tooLittleTextMessage = fmt.Sprintf(
 	shingleSize,
 )
 
+// ErrNoMatchingOccupation marks a job the occupation classification could not
+// place: it reached a unit group, but none of that unit group's occupation
+// groups fit, so the job may be a new role. The job is skipped, not saved,
+// and the role is recorded as an occupation suggestion. Once an admin adds
+// the role, a later crawl ingests the job normally. It is not a failure.
+var ErrNoMatchingOccupation = errors.New("no matching occupation group")
+
+// SkippedJobError is the ErrNoMatchingOccupation a job is skipped with, with
+// what a log line needs.
+type SkippedJobError struct {
+	// Role is the role name suggested for the job.
+	Role string
+	// UnitGroupID is the unit group the job was placed in.
+	UnitGroupID uint
+	// NewSuggestion is true if this job created the suggestion, false if
+	// another job had already suggested the same role.
+	NewSuggestion bool
+}
+
+func (e *SkippedJobError) Error() string {
+	return fmt.Sprintf("%v: suggested role %q under unit group %d", ErrNoMatchingOccupation, e.Role, e.UnitGroupID)
+}
+
+func (e *SkippedJobError) Unwrap() error { return ErrNoMatchingOccupation }
+
 // FailedJob reports one job's save failure, keyed by the crawler-generated
 // job_id. A job not present in a ProcessBatch response's failures either
 // saved successfully or was a duplicate that got its crawler_run_id updated.
@@ -64,14 +89,15 @@ type FailedJob struct {
 // + duplicate check for every job, then a per-job save or duplicate
 // update (each new job extracted + classified first).
 type IngestionService struct {
-	jobPosts             *service.JobPostService
-	sources              *service.SourceService
-	crawlerRuns          *service.CrawlerRunService
-	llmClient            *llm.Client
-	model                string
-	metadataBuilder      *MetadataBuilder
-	industryClassifier   *IndustryClassifier
-	occupationClassifier *OccupationClassifier
+	jobPosts              *service.JobPostService
+	sources               *service.SourceService
+	crawlerRuns           *service.CrawlerRunService
+	llmClient             *llm.Client
+	model                 string
+	metadataBuilder       *MetadataBuilder
+	industryClassifier    *IndustryClassifier
+	occupationClassifier  *OccupationClassifier
+	occupationSuggestions *service.OccupationSuggestionService
 
 	numPerm          int
 	numBands         int
@@ -81,7 +107,8 @@ type IngestionService struct {
 // NewIngestionService wires dedup, classification, and metadata
 // together. industryClassifier, occupationClassifier, and
 // metadataBuilder are built by the caller (each needs its own set of
-// services)
+// services). occupationSuggestions records the roles of jobs the occupation
+// classification has no group for.
 func NewIngestionService(
 	jobPosts *service.JobPostService,
 	sources *service.SourceService,
@@ -90,6 +117,7 @@ func NewIngestionService(
 	model string,
 	industryClassifier *IndustryClassifier,
 	occupationClassifier *OccupationClassifier,
+	occupationSuggestions *service.OccupationSuggestionService,
 	metadataBuilder *MetadataBuilder,
 	jaccardThreshold float64,
 ) *IngestionService {
@@ -97,27 +125,36 @@ func NewIngestionService(
 	const numBands = 8
 
 	return &IngestionService{
-		jobPosts:             jobPosts,
-		sources:              sources,
-		crawlerRuns:          crawlerRuns,
-		llmClient:            llmClient,
-		model:                model,
-		metadataBuilder:      metadataBuilder,
-		industryClassifier:   industryClassifier,
-		occupationClassifier: occupationClassifier,
-		numPerm:              numPerm,
-		numBands:             numBands,
-		jaccardThreshold:     jaccardThreshold,
+		jobPosts:              jobPosts,
+		sources:               sources,
+		crawlerRuns:           crawlerRuns,
+		llmClient:             llmClient,
+		model:                 model,
+		metadataBuilder:       metadataBuilder,
+		industryClassifier:    industryClassifier,
+		occupationClassifier:  occupationClassifier,
+		occupationSuggestions: occupationSuggestions,
+		numPerm:               numPerm,
+		numBands:              numBands,
+		jaccardThreshold:      jaccardThreshold,
 	}
 }
 
 // ProcessBatch runs the full pipeline for one crawl batch. Every job is
 // attempted, sequentially and in its own DB transaction, regardless of
 // whether earlier jobs in the batch failed. Only failures are returned;
-// a job not present in the result saved successfully or was a duplicate
-// that got its crawler_run_id updated.
+// a job not present in the result saved successfully, was a duplicate
+// that got its crawler_run_id updated, or was skipped because the occupation
+// classification has no group for it yet (logged, and recorded as an
+// occupation suggestion; see ErrNoMatchingOccupation).
 func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInput) []FailedJob {
 	var failures []FailedJob
+	skipped := 0
+	defer func() {
+		if skipped > 0 {
+			log.Printf("batch of %d jobs: %d skipped (no matching occupation group), %d failed", len(rawJobs), skipped, len(failures))
+		}
+	}()
 	// A batch nearly always comes from one source, so look each source up once,
 	// by id when the job carries one and by name otherwise.
 	sourceChecks := make(map[string]*FailedJob)
@@ -298,6 +335,12 @@ func (s *IngestionService) ProcessBatch(ctx context.Context, rawJobs []RawJobInp
 		}
 
 		jobPost, err := s.extractAndClassify(ctx, raw, sig)
+		var skip *SkippedJobError
+		if errors.As(err, &skip) {
+			skipped++
+			s.logSkippedJob(raw, skip)
+			continue
+		}
 		if err != nil {
 			statusCode := http.StatusUnprocessableEntity
 			if errors.Is(err, ErrTransientExtractionFailure) {
@@ -473,6 +516,29 @@ type extractedJob struct {
 // employer/job_role/location/description/source come directly from the
 // raw crawled input rather than being re-derived by the LLM.
 func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInput, sig []uint32) (models.JobPost, error) {
+	jobText := fmt.Sprintf(
+		"Employer: %s\nJob Role: %s\nLocation: %s\nSource: %s\n\nDescription:\n%s",
+		raw.Employer, raw.JobRole, raw.Location, raw.Source, raw.Description,
+	)
+
+	// Occupation first: a job with no group to go in is skipped, and that
+	// should not cost the extraction LLM call.
+	occupation, err := s.occupationClassifier.ClassifyWithSuggestion(ctx, jobText)
+	if err != nil {
+		return models.JobPost{}, fmt.Errorf("occupation classification: %w", err)
+	}
+	if occupation.NoFit() {
+		created, err := s.occupationSuggestions.Suggest(ctx, occupation.SuggestedRole)
+		if err != nil {
+			if errors.Is(err, service.ErrValidation) {
+				return models.JobPost{}, fmt.Errorf("recording occupation suggestion: %w", err)
+			}
+			return models.JobPost{}, fmt.Errorf("%w: recording occupation suggestion: %v", ErrTransientExtractionFailure, err)
+		}
+		return models.JobPost{}, &SkippedJobError{Role: occupation.SuggestedRole, UnitGroupID: occupation.UnitGroupID, NewSuggestion: created}
+	}
+	occupationGroupID := occupation.ID
+
 	schema, instruction, options, err := s.metadataBuilder.Build(ctx)
 	if err != nil {
 		return models.JobPost{}, fmt.Errorf("building extraction schema: %w", err)
@@ -482,11 +548,6 @@ func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInp
 	if err != nil {
 		return models.JobPost{}, fmt.Errorf("marshaling extraction schema: %w", err)
 	}
-
-	jobText := fmt.Sprintf(
-		"Employer: %s\nJob Role: %s\nLocation: %s\nSource: %s\n\nDescription:\n%s",
-		raw.Employer, raw.JobRole, raw.Location, raw.Source, raw.Description,
-	)
 
 	prompt := buildExtractionPrompt(instruction, schemaJSON, jobText)
 
@@ -503,10 +564,6 @@ func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInp
 	industrySubclassID, err := s.industryClassifier.Classify(ctx, jobText)
 	if err != nil {
 		return models.JobPost{}, fmt.Errorf("industry classification: %w", err)
-	}
-	occupationGroupID, err := s.occupationClassifier.Classify(ctx, jobText)
-	if err != nil {
-		return models.JobPost{}, fmt.Errorf("occupation classification: %w", err)
 	}
 
 	postedAt, err := parsePostedAt(extracted.MetaData.PostedAt)
@@ -572,6 +629,19 @@ func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInp
 			MinhashSignature:      ToPQArray(sig),
 		},
 	}, nil
+}
+
+// logSkippedJob logs one job skipped because no occupation group fits it, with
+// enough to find the job again, and a separate line the first time a role is
+// suggested.
+func (s *IngestionService) logSkippedJob(raw RawJobInput, skip *SkippedJobError) {
+	log.Printf(
+		"skipping job: no matching occupation group; suggested role %q under unit group %d (job_id=%q source=%q external_id=%q role=%q employer=%q crawler_run=%d)",
+		skip.Role, skip.UnitGroupID, raw.JobID, raw.Source, raw.ExternalID, raw.JobRole, raw.Employer, raw.CrawlerRunID,
+	)
+	if skip.NewSuggestion {
+		log.Printf("new occupation suggestion %q recorded", skip.Role)
+	}
 }
 
 // normalizeWorkMode lower-cases and trims the LLM's work_mode and accepts
