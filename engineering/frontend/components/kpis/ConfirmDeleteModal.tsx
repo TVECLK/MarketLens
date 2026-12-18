@@ -8,6 +8,9 @@ interface ConfirmDeleteModalProps {
   onCancel: () => void;
   onConfirm: () => void;
   isPending: boolean;
+  /** The confirm button's text, and its text while pending. Default to "Delete" / "Deleting...". */
+  confirmLabel?: string;
+  pendingLabel?: string;
 }
 
 export default function ConfirmDeleteModal({
@@ -16,6 +19,8 @@ export default function ConfirmDeleteModal({
   onCancel,
   onConfirm,
   isPending,
+  confirmLabel = "Delete",
+  pendingLabel = "Deleting...",
 }: ConfirmDeleteModalProps) {
   return (
     <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 px-4">
@@ -44,7 +49,7 @@ export default function ConfirmDeleteModal({
             disabled={isPending}
             className="cursor-pointer text-xs font-bold text-white bg-red-600 hover:bg-red-700 px-4 py-2 rounded-full transition-all disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {isPending ? "Deleting..." : "Delete"}
+            {isPending ? pendingLabel : confirmLabel}
           </button>
         </div>
       </div>

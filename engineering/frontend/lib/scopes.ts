@@ -72,6 +72,17 @@ export const READ_SCOPES = {
   sources: 'sources:read',
 } as const
 
+/**
+ * Permissions for the job roles that crawled ads mention but the occupation classification does not
+ * have yet. Listing them is `GET /occupation/suggestions`; rejecting one is
+ * `DELETE /occupation/suggestions/:id`. Adding one as an occupation group is the ordinary
+ * `occupation-groups:create`.
+ */
+export const OCCUPATION_SUGGESTION_SCOPES = {
+  read: 'occupation-suggestions:read',
+  delete: 'occupation-suggestions:delete',
+} as const
+
 // build the appScopes string to send to the IDP
 export const appScopes = [
   'openid',
@@ -79,6 +90,7 @@ export const appScopes = [
   ...Object.values(RESOURCE_SCOPES).flatMap((resource) => ALL_CRUD_ACTIONS.map((action) => scopeFor(resource, action))),
   ...Object.values(PAGE_SCOPES),
   ...Object.values(READ_SCOPES),
+  ...Object.values(OCCUPATION_SUGGESTION_SCOPES),
 ]
 
 export const scopeString = appScopes.join(' ')

@@ -75,16 +75,23 @@ func NewUnitGroupService(store *repositories.Store) *CRUDService[models.UnitGrou
 	)
 }
 
+// validateOccupationGroup is the rule for adding an occupation group: name
+// and code are required and the unit group must exist. Shared by the generic
+// create and the create-from-suggestion path, so both enforce the same thing.
+func validateOccupationGroup(store *repositories.Store) func(context.Context, *models.OccupationGroup) error {
+	return func(ctx context.Context, item *models.OccupationGroup) error {
+		if err := validateNameAndCode(item.Name, item.Code); err != nil {
+			return err
+		}
+		_, err := store.UnitGroups().GetByID(ctx, item.UnitGroupID)
+		return validateParentExists(err, gorm.ErrRecordNotFound, "unit_group_id", item.UnitGroupID)
+	}
+}
+
 func NewOccupationGroupService(store *repositories.Store) *CRUDService[models.OccupationGroup] {
 	return NewCRUDServiceFromRepository(
 		store.OccupationGroups(),
-		func(ctx context.Context, item *models.OccupationGroup) error {
-			if err := validateNameAndCode(item.Name, item.Code); err != nil {
-				return err
-			}
-			_, err := store.UnitGroups().GetByID(ctx, item.UnitGroupID)
-			return validateParentExists(err, gorm.ErrRecordNotFound, "unit_group_id", item.UnitGroupID)
-		},
+		validateOccupationGroup(store),
 		WithParentLookups(func(ctx context.Context, parentID uint, fromDate, toDate *time.Time) ([]models.OccupationGroup, error) {
 			if fromDate != nil && toDate != nil {
 				return store.GetOccupationGroupsByUnitGroupForDateRange(ctx, parentID, *fromDate, *toDate)

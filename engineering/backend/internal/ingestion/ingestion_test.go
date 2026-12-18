@@ -455,6 +455,7 @@ func TestProcessBatch_LLMRejectsRequests(t *testing.T) {
 				"test-model",
 				newIndustryClassifier(svcs, client),
 				newOccupationClassifier(svcs, client),
+				svcs.OccupationSuggestions,
 				newMetadataBuilder(svcs, 0),
 				0.65,
 			)

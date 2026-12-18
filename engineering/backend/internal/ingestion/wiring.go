@@ -54,6 +54,7 @@ func NewServiceFromConfig(svcs *service.Services, llmCfg llm.Config, pipeline Pi
 		llmCfg.Model,
 		industryClassifier,
 		occupationClassifier,
+		svcs.OccupationSuggestions,
 		metadataBuilder,
 		pipeline.DedupThreshold,
 	)

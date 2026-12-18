@@ -117,6 +117,7 @@ func newIngestionService(t *testing.T, db *gorm.DB, respond mocks.Responder) *in
 		"test-model",
 		newIndustryClassifier(svcs, client),
 		newOccupationClassifier(svcs, client),
+		svcs.OccupationSuggestions,
 		newMetadataBuilder(svcs, 0),
 		0.65,
 	)

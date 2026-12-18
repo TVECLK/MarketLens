@@ -162,3 +162,36 @@ func buildAskToPickPrompt(jobText string, options []Option, levelName string) st
 		levelName, jobText, levelName, optionLines.String(),
 	)
 }
+
+// buildPickOrSuggestPrompt is buildAskToPickPrompt for the last level of the
+// occupation walk. The job has already been placed in a unit group, so the
+// model may decline every listed occupation group, but then it must name the
+// role, so the admin can add it to the classification. options may be empty
+// (a unit group with no occupation groups yet); the model is still asked, for
+// the name.
+func buildPickOrSuggestPrompt(jobText string, options []Option, levelName string) string {
+	var optionLines strings.Builder
+	if len(options) == 0 {
+		optionLines.WriteString("(none defined yet)\n")
+	}
+	for _, o := range options {
+		fmt.Fprintf(&optionLines, "%d: %s\n", o.ID, o.Name)
+	}
+
+	return fmt.Sprintf(
+		"You are classifying a job posting into a %s.\n\n"+
+			"Job details:\n%s\n\n"+
+			"These are the existing %ss for this job's category:\n%s\n"+
+			"If one of them is the same occupation as this job, return its id, even if the "+
+			"job title is worded differently or has a prefix such as Senior or Junior. "+
+			"The id MUST be exactly one of the ids listed above — never invent or modify one.\n"+
+			"Only if the job is a different occupation that none of the listed ones covers, "+
+			"return id 0 and give role_name: the short, generic title of the occupation. "+
+			"role_name must be 2 to 5 words in Title Case, singular, and must NOT contain "+
+			"seniority (Junior, Senior, Lead), employer or place names, salary, or "+
+			"qualifications. Examples: \"Senior Prompt Engineer - Colombo (Remote)\" -> "+
+			"\"Prompt Engineer\"; \"Drone Pilot Needed Urgently\" -> \"Drone Pilot\".\n"+
+			`Respond ONLY with JSON in this exact format: {"id": <chosen id as integer, or 0>, "role_name": "<only when id is 0>"}`,
+		levelName, jobText, levelName, optionLines.String(),
+	)
+}

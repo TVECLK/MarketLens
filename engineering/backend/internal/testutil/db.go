@@ -55,7 +55,7 @@ func SetupTestDB(t *testing.T) *gorm.DB {
 // migrateAll runs AutoMigrate in dependency order: parent/lookup tables
 // first, then tables that hold a foreign key into them.
 func migrateAll(db *gorm.DB) error {
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		// --- Lookup / reference tables (no FK dependencies) ---
 		&models.Employer{},
 		&models.JobType{},
@@ -77,6 +77,7 @@ func migrateAll(db *gorm.DB) error {
 		&models.MinorGroup{},
 		&models.UnitGroup{},
 		&models.OccupationGroup{},
+		&models.OccupationSuggestion{},
 
 		// --- Industry classification hierarchy (parent before child) ---
 		&models.IndustrySector{},
@@ -90,5 +91,13 @@ func migrateAll(db *gorm.DB) error {
 		&models.JobMetaData{},
 		&models.LshIndex{},
 		&models.SourceListing{},
-	)
+	); err != nil {
+		return err
+	}
+
+	// AutoMigrate can't express an expression index, so it is created by hand.
+	// It mirrors uq_occupation_suggestion_name in sql/schema.sql (SQLite has
+	// trim(), not Postgres's btrim()).
+	return db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS uq_occupation_suggestion_name
+		ON occupation_suggestion (lower(trim(name)))`).Error
 }
