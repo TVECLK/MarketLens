@@ -452,6 +452,8 @@ type extractedJob struct {
 		GeoData struct {
 			Province string `json:"province"`
 		} `json:"geo_data"`
+		Country               string  `json:"country"`
+		JobScope              string  `json:"job_scope"`
 		PostedAt              string  `json:"posted_at"`
 		ConfidenceScore       float64 `json:"confidence_score"`
 		FormalityID           uint    `json:"formality_id"`
@@ -530,6 +532,13 @@ func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInp
 	crawlerRunID := raw.CrawlerRunID
 
 	workMode := normalizeWorkMode(extracted.WorkMode)
+	country := normalizeCountry(extracted.MetaData.Country)
+	jobScope := normalizeJobScope(extracted.MetaData.JobScope)
+
+	var geoData *models.GeoData
+	if province := strings.TrimSpace(extracted.MetaData.GeoData.Province); province != "" && jobScope == models.JobScopeLocal {
+		geoData = &models.GeoData{Province: province}
+	}
 
 	// A job that carries its source id is saved under that id, which SaveOneJob
 	// re-checks; otherwise the name is resolved at save time, as crawlers expect.
@@ -555,7 +564,9 @@ func (s *IngestionService) extractAndClassify(ctx context.Context, raw RawJobInp
 		Skills:         skills,
 		MetaData: models.JobMetaData{
 			CrawlerRunID:          &crawlerRunID,
-			GeoData:               &models.GeoData{Province: extracted.MetaData.GeoData.Province},
+			GeoData:               geoData,
+			JobScope:              jobScope,
+			Country:               country,
 			Source:                sourceRef,
 			SourceID:              sourceID,
 			AiVersion:             &models.AiVersion{Version: s.model},
@@ -584,6 +595,27 @@ func normalizeWorkMode(raw string) models.WorkMode {
 		return m
 	}
 	return models.WorkModeOnsite
+}
+
+// normalizeCountry trims the LLM's country; an empty value means the ad did
+// not name one.
+func normalizeCountry(raw string) string {
+	if c := strings.TrimSpace(raw); c != "" {
+		return c
+	}
+	return models.CountryNotSpecified
+}
+
+// normalizeJobScope lower-cases and trims the LLM's job_scope and accepts only
+// local or foreign. Anything else falls back to local: an invalid enum value
+// would fail the insert, and the retries would each rerun the LLM extraction
+// for nothing.
+func normalizeJobScope(raw string) models.JobScope {
+	switch s := models.JobScope(strings.ToLower(strings.TrimSpace(raw))); s {
+	case models.JobScopeLocal, models.JobScopeForeign:
+		return s
+	}
+	return models.JobScopeLocal
 }
 
 func parsePostedAt(raw string) (time.Time, error) {

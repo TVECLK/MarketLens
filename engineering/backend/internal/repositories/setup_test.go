@@ -119,3 +119,66 @@ func seedProvince(t *testing.T, db *gorm.DB, province string) uint {
 	}
 	return geo.ID
 }
+
+// occupationChain holds the ids of one occupation hierarchy, one row per level,
+// with two occupation groups that share a unit group.
+type occupationChain struct {
+	majorID, subMajorID, minorID, unitID, groupAID, groupBID uint
+}
+
+// seedOccupationChain creates the hierarchy with every row created at
+// createdAt. Analytics queries only list levels that existed by the end of
+// their date range, so callers backdate it to before that range.
+func seedOccupationChain(t *testing.T, db *gorm.DB, createdAt time.Time) occupationChain {
+	t.Helper()
+	major := models.MajorGroup{Name: "Managers", Code: "1", CreatedAt: createdAt}
+	mustCreate(t, db, &major)
+	subMajor := models.SubMajorGroup{MajorGroupID: major.ID, Name: "Sub major", Code: "11", CreatedAt: createdAt}
+	mustCreate(t, db, &subMajor)
+	minor := models.MinorGroup{SubMajorGroupID: subMajor.ID, Name: "Minor", Code: "111", CreatedAt: createdAt}
+	mustCreate(t, db, &minor)
+	unit := models.UnitGroup{MinorGroupID: minor.ID, Name: "Unit", Code: "1111", CreatedAt: createdAt}
+	mustCreate(t, db, &unit)
+	groupA := models.OccupationGroup{UnitGroupID: unit.ID, Name: "Group A", Code: "11111", CreatedAt: createdAt}
+	mustCreate(t, db, &groupA)
+	groupB := models.OccupationGroup{UnitGroupID: unit.ID, Name: "Group B", Code: "11112", CreatedAt: createdAt}
+	mustCreate(t, db, &groupB)
+	return occupationChain{
+		majorID: major.ID, subMajorID: subMajor.ID, minorID: minor.ID,
+		unitID: unit.ID, groupAID: groupA.ID, groupBID: groupB.ID,
+	}
+}
+
+// industryChain holds the ids of one industry hierarchy, one row per level,
+// with two subclasses that share a class.
+type industryChain struct {
+	sectorID, divisionID, groupID, classID, subclassAID, subclassBID uint
+}
+
+// seedIndustryChain creates the hierarchy the way seedOccupationChain does.
+func seedIndustryChain(t *testing.T, db *gorm.DB, createdAt time.Time) industryChain {
+	t.Helper()
+	sector := models.IndustrySector{Name: "Services", Code: "S", CreatedAt: createdAt}
+	mustCreate(t, db, &sector)
+	division := models.IndustryDivision{IndustrySectorID: sector.ID, Name: "Division", Code: "10", CreatedAt: createdAt}
+	mustCreate(t, db, &division)
+	group := models.IndustryGroup{IndustryDivisionID: division.ID, Name: "Group", Code: "101", CreatedAt: createdAt}
+	mustCreate(t, db, &group)
+	class := models.IndustryClass{IndustryGroupID: group.ID, Name: "Class", Code: "1011", CreatedAt: createdAt}
+	mustCreate(t, db, &class)
+	subclassA := models.IndustrySubclass{IndustryClassID: class.ID, Name: "Subclass A", Code: "10111", CreatedAt: createdAt}
+	mustCreate(t, db, &subclassA)
+	subclassB := models.IndustrySubclass{IndustryClassID: class.ID, Name: "Subclass B", Code: "10112", CreatedAt: createdAt}
+	mustCreate(t, db, &subclassB)
+	return industryChain{
+		sectorID: sector.ID, divisionID: division.ID, groupID: group.ID, classID: class.ID,
+		subclassAID: subclassA.ID, subclassBID: subclassB.ID,
+	}
+}
+
+func mustCreate(t *testing.T, db *gorm.DB, v interface{}) {
+	t.Helper()
+	if err := db.Create(v).Error; err != nil {
+		t.Fatalf("failed to create %T: %v", v, err)
+	}
+}

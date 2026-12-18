@@ -9,6 +9,14 @@ import (
 	"gorm.io/gorm"
 )
 
+// localJobScopeSQL restricts a query to jobs whose work is performed in Sri
+// Lanka. Every analytics query that counts jobs applies it next to its
+// meta_data.posted_at range, so foreign jobs never reach the dashboard.
+//
+// In a LEFT JOIN meta_data it must stay inside the ON clause: moved to WHERE it
+// would turn the join into an inner join and drop levels that have no jobs.
+const localJobScopeSQL = "meta_data.job_scope = 'local'"
+
 // levelRowExists reports whether id existed, at some point during
 // [fromDate, toDate], in the table backing the given hierarchy level — not
 // just whether it's active right now, so a since-deleted row still counts
@@ -49,7 +57,7 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN minor_group ON minor_group.id = unit_group.minor_group_id").
 				Joins("JOIN sub_major_group ON sub_major_group.id = minor_group.sub_major_group_id").
 				Where("sub_major_group.major_group_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "sub-major-group":
 			return r.db.WithContext(ctx).Table("job_post").
@@ -59,7 +67,7 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN unit_group ON unit_group.id = occupation_group.unit_group_id").
 				Joins("JOIN minor_group ON minor_group.id = unit_group.minor_group_id").
 				Where("minor_group.sub_major_group_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "minor-group":
 			return r.db.WithContext(ctx).Table("job_post").
@@ -68,7 +76,7 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN occupation_group ON occupation_group.id = meta_data.occupation_group_id").
 				Joins("JOIN unit_group ON unit_group.id = occupation_group.unit_group_id").
 				Where("unit_group.minor_group_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "unit-group":
 			return r.db.WithContext(ctx).Table("job_post").
@@ -76,14 +84,14 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN meta_data ON meta_data.job_post_id = job_post.id").
 				Joins("JOIN occupation_group ON occupation_group.id = meta_data.occupation_group_id").
 				Where("occupation_group.unit_group_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "occupation-group":
 			return r.db.WithContext(ctx).Table("job_post").
 				Select("job_post.id").
 				Joins("JOIN meta_data ON meta_data.job_post_id = job_post.id").
 				Where("meta_data.occupation_group_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		default:
 			return nil, fmt.Errorf("invalid level '%s' for standard 'occupation'", level)
@@ -99,7 +107,7 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN industry_group ON industry_group.id = industry_class.industry_group_id").
 				Joins("JOIN industry_division ON industry_division.id = industry_group.industry_division_id").
 				Where("industry_division.industry_sector_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "industry-division":
 			return r.db.WithContext(ctx).Table("job_post").
@@ -109,7 +117,7 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN industry_class ON industry_class.id = industry_subclass.industry_class_id").
 				Joins("JOIN industry_group ON industry_group.id = industry_class.industry_group_id").
 				Where("industry_group.industry_division_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "industry-group":
 			return r.db.WithContext(ctx).Table("job_post").
@@ -118,7 +126,7 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN industry_subclass ON industry_subclass.id = meta_data.industry_subclass_id").
 				Joins("JOIN industry_class ON industry_class.id = industry_subclass.industry_class_id").
 				Where("industry_class.industry_group_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "industry-class":
 			return r.db.WithContext(ctx).Table("job_post").
@@ -126,14 +134,14 @@ func (r *Store) buildJobPostIDsForLevel(ctx context.Context, standard, level str
 				Joins("JOIN meta_data ON meta_data.job_post_id = job_post.id").
 				Joins("JOIN industry_subclass ON industry_subclass.id = meta_data.industry_subclass_id").
 				Where("industry_subclass.industry_class_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		case "industry-subclass":
 			return r.db.WithContext(ctx).Table("job_post").
 				Select("job_post.id").
 				Joins("JOIN meta_data ON meta_data.job_post_id = job_post.id").
 				Where("meta_data.industry_subclass_id = ?", id).
-				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive), nil
+				Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive), nil
 
 		default:
 			return nil, fmt.Errorf("invalid level '%s' for standard 'industry'", level)
@@ -450,7 +458,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Joins("LEFT JOIN minor_group ON minor_group.sub_major_group_id = sub_major_group.id").
 				Joins("LEFT JOIN unit_group ON unit_group.minor_group_id = minor_group.id").
 				Joins("LEFT JOIN occupation_group ON occupation_group.unit_group_id = unit_group.id").
-				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("sub_major_group.major_group_id = ?", id).
 				Group("sub_major_group.id, sub_major_group.name, sub_major_group.code")
@@ -464,7 +472,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Where("minor_group.deleted_at IS NULL OR minor_group.deleted_at >= ?", fromDate).
 				Joins("LEFT JOIN unit_group ON unit_group.minor_group_id = minor_group.id").
 				Joins("LEFT JOIN occupation_group ON occupation_group.unit_group_id = unit_group.id").
-				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("minor_group.sub_major_group_id = ?", id).
 				Group("minor_group.id, minor_group.name, minor_group.code")
@@ -477,7 +485,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Where("unit_group.created_at < ?", toDateExclusive).
 				Where("unit_group.deleted_at IS NULL OR unit_group.deleted_at >= ?", fromDate).
 				Joins("LEFT JOIN occupation_group ON occupation_group.unit_group_id = unit_group.id").
-				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("unit_group.minor_group_id = ?", id).
 				Group("unit_group.id, unit_group.name, unit_group.code")
@@ -489,7 +497,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Select("occupation_group.id, occupation_group.name, occupation_group.code, COALESCE(SUM(job_post.no_of_vacancies), 0) AS open_job_count").
 				Where("occupation_group.created_at < ?", toDateExclusive).
 				Where("occupation_group.deleted_at IS NULL OR occupation_group.deleted_at >= ?", fromDate).
-				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.occupation_group_id = occupation_group.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("occupation_group.unit_group_id = ?", id).
 				Group("occupation_group.id, occupation_group.name, occupation_group.code")
@@ -512,7 +520,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Joins("LEFT JOIN industry_group ON industry_group.industry_division_id = industry_division.id").
 				Joins("LEFT JOIN industry_class ON industry_class.industry_group_id = industry_group.id").
 				Joins("LEFT JOIN industry_subclass ON industry_subclass.industry_class_id = industry_class.id").
-				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("industry_division.industry_sector_id = ?", id).
 				Group("industry_division.id, industry_division.name, industry_division.code")
@@ -526,7 +534,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Where("industry_group.deleted_at IS NULL OR industry_group.deleted_at >= ?", fromDate).
 				Joins("LEFT JOIN industry_class ON industry_class.industry_group_id = industry_group.id").
 				Joins("LEFT JOIN industry_subclass ON industry_subclass.industry_class_id = industry_class.id").
-				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("industry_group.industry_division_id = ?", id).
 				Group("industry_group.id, industry_group.name, industry_group.code")
@@ -539,7 +547,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Where("industry_class.created_at < ?", toDateExclusive).
 				Where("industry_class.deleted_at IS NULL OR industry_class.deleted_at >= ?", fromDate).
 				Joins("LEFT JOIN industry_subclass ON industry_subclass.industry_class_id = industry_class.id").
-				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("industry_class.industry_group_id = ?", id).
 				Group("industry_class.id, industry_class.name, industry_class.code")
@@ -551,7 +559,7 @@ func (r *Store) GetLevelChildren(ctx context.Context, standard, level string, id
 				Select("industry_subclass.id, industry_subclass.name, industry_subclass.code, COALESCE(SUM(job_post.no_of_vacancies), 0) AS open_job_count").
 				Where("industry_subclass.created_at < ?", toDateExclusive).
 				Where("industry_subclass.deleted_at IS NULL OR industry_subclass.deleted_at >= ?", fromDate).
-				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+				Joins("LEFT JOIN meta_data ON meta_data.industry_subclass_id = industry_subclass.id AND meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 				Joins("LEFT JOIN job_post ON job_post.id = meta_data.job_post_id").
 				Where("industry_subclass.industry_class_id = ?", id).
 				Group("industry_subclass.id, industry_subclass.name, industry_subclass.code")
@@ -621,7 +629,7 @@ func (r *Store) jobCountByRoot(ctx context.Context, h hierarchyChain, fromDate, 
 	leafCounts := db.Table("meta_data").
 		Select(fmt.Sprintf("meta_data.%s AS leaf_id, SUM(job_post.no_of_vacancies) AS vacancies", h.leafFKColumn)).
 		Joins("JOIN job_post ON job_post.id = meta_data.job_post_id").
-		Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+		Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 		Where(fmt.Sprintf("meta_data.%s IS NOT NULL", h.leafFKColumn)).
 		Group("meta_data." + h.leafFKColumn)
 
@@ -691,7 +699,7 @@ func (r *Store) GetTotalVacancyCount(ctx context.Context, fromDate, toDate time.
 	err := r.db.WithContext(ctx).Table("job_post").
 		Select("COALESCE(SUM(job_post.no_of_vacancies), 0)").
 		Joins("JOIN meta_data ON meta_data.job_post_id = job_post.id").
-		Where("meta_data.posted_at >= ? AND meta_data.posted_at < ?", fromDate, toDateExclusive).
+		Where("meta_data.posted_at >= ? AND meta_data.posted_at < ? AND "+localJobScopeSQL, fromDate, toDateExclusive).
 		Scan(&total).Error
 
 	if err != nil {
@@ -709,7 +717,10 @@ func (r *Store) GetDashboardCardData(ctx context.Context) (models.DashboardCardD
 
 	err := r.db.WithContext(ctx).Raw(`
 		SELECT (SELECT COUNT(*) FROM source) AS source_count,
-		       (SELECT COALESCE(SUM(no_of_vacancies), 0) FROM job_post) AS all_time_vacancy_count,
+		       (SELECT COALESCE(SUM(job_post.no_of_vacancies), 0)
+		        FROM job_post
+		        JOIN meta_data ON meta_data.job_post_id = job_post.id
+		        WHERE meta_data.job_scope = 'local') AS all_time_vacancy_count,
 		       (SELECT COUNT(*) FROM industry_sector) AS industry_count
 	`).Scan(&data).Error
 	if err != nil {
@@ -733,6 +744,7 @@ func (r *Store) GetVacancyTrendDaily(ctx context.Context, fromDate, toDate time.
 		FROM generate_series(?::date, ?::date, '1 day'::interval) AS day_series(day)
 		LEFT JOIN meta_data ON meta_data.posted_at >= day_series.day
 		                    AND meta_data.posted_at < day_series.day + interval '1 day'
+		                    AND meta_data.job_scope = 'local'
 		LEFT JOIN job_post ON job_post.id = meta_data.job_post_id
 		GROUP BY day_series.day
 		ORDER BY day_series.day ASC
@@ -774,6 +786,7 @@ func (r *Store) GetVacancyTrendMonthly(ctx context.Context, fromDate, toDate tim
 		                    AND meta_data.posted_at < month_series.month + interval '1 month'
 		                    AND meta_data.posted_at >= ?
 		                    AND meta_data.posted_at < ?
+		                    AND meta_data.job_scope = 'local'
 		LEFT JOIN job_post ON job_post.id = meta_data.job_post_id
 		GROUP BY month_series.month
 		ORDER BY month_series.month ASC

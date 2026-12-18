@@ -37,6 +37,8 @@ var Schema = map[string]any{
 					},
 					"required": []string{"province"},
 				},
+				"country":   map[string]any{"type": "string"},
+				"job_scope": map[string]any{"type": "string", "enum": []string{"local", "foreign"}},
 				"posted_at": map[string]any{
 					"type":    "string",
 					"pattern": `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`,
@@ -50,7 +52,7 @@ var Schema = map[string]any{
 				"experience_id":           map[string]any{"type": "integer"},
 			},
 			"required": []string{
-				"geo_data", "confidence_score",
+				"geo_data", "country", "job_scope", "confidence_score",
 				"formality_id", "gender_id", "vocational_education_id",
 				"employment_sector_id", "education_level_id", "experience_id",
 			},
@@ -93,12 +95,24 @@ Default: "onsite"
 
 4. 'meta_data': Object containing all metadata fields:
 
-- 'geo_data': Infer the Sri Lankan province from the location text.
+- 'country': The country where the work is performed, as its English name (e.g. "Sri Lanka", "United Arab Emirates").
+    Use the location, employer and description. If the text does not say, use "Not specified". Do not guess.
+    Default: "Not specified"
+
+- 'job_scope': Whether the work is performed inside or outside Sri Lanka.
+    Must be one of: "local", "foreign"
+    - "foreign": the work is performed outside Sri Lanka. This includes Sri Lankan recruitment agencies advertising overseas jobs.
+    - "local": the work is performed in Sri Lanka.
+    If the country is "Not specified", decide from other clues (currency, phone codes, employer, wording). If there is no clue at all, use "local".
+    Default: "local"
+
+- 'geo_data': Infer the Sri Lankan province from the location text, ONLY when job_scope is "local".
     Format: {"province": "<province>"}
     Must match EXACTLY ONE from this list:
     ["Western", "Central", "Northern", "Eastern", "North Western",
         "North Central", "Uva", "Southern", "Sabaragamuwa"]
-    Default: {"province": "Western"}
+    If job_scope is "foreign", or the province cannot be inferred, use {"province": ""}.
+    Default: {"province": ""}
 
 - 'posted_at': ISO 8601 timestamp, ONLY if an explicit posting date is stated in the job text (e.g. "Posted on 15th March 2026").
     Format: "YYYY-MM-DDTHH:MM:SSZ"
