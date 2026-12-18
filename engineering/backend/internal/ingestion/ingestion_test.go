@@ -195,6 +195,52 @@ func TestProcessBatch_Succeeds(t *testing.T) {
 			},
 		},
 		{
+			// A foreign job keeps its country, and carries no province even if
+			// the LLM returned one.
+			name: "foreign job stores its country and scope and has no province",
+			respond: extractionResponder(strings.Replace(validExtractionJSON,
+				`"geo_data": {"province": "Western"},`,
+				`"geo_data": {"province": "Western"}, "country": "United Arab Emirates", "job_scope": "foreign",`, 1)),
+			batch: []ingestion.RawJobInput{
+				rawJob("job-1", "Gulf Hospitality", "Hotel Waiter", "Dubai", "Overseas hotel vacancy recruited through a Colombo agency.", "Test", 1),
+			},
+			wantJobs: 1,
+			check: func(t *testing.T, jobs []models.JobPost) {
+				meta := jobs[0].MetaData
+				if meta.JobScope != models.JobScopeForeign {
+					t.Errorf("expected JobScope foreign, got %q", meta.JobScope)
+				}
+				if meta.Country != "United Arab Emirates" {
+					t.Errorf("expected Country United Arab Emirates, got %q", meta.Country)
+				}
+				if meta.GeoDataID != nil {
+					t.Errorf("expected no province for a foreign job, got GeoDataID %d", *meta.GeoDataID)
+				}
+			},
+		},
+		{
+			// Fields the LLM left out fall back to local / Not specified, so the
+			// insert never fails on a NOT NULL column.
+			name:    "omitted country and scope become local and Not specified",
+			respond: extractionResponder(validExtractionJSON),
+			batch: []ingestion.RawJobInput{
+				rawJob("job-1", "Test Co", "Tester", "Colombo", "Testing missing country handling", "Test", 1),
+			},
+			wantJobs: 1,
+			check: func(t *testing.T, jobs []models.JobPost) {
+				meta := jobs[0].MetaData
+				if meta.JobScope != models.JobScopeLocal {
+					t.Errorf("expected JobScope local, got %q", meta.JobScope)
+				}
+				if meta.Country != models.CountryNotSpecified {
+					t.Errorf("expected Country %q, got %q", models.CountryNotSpecified, meta.Country)
+				}
+				if meta.GeoDataID == nil {
+					t.Error("expected the local job to keep its province")
+				}
+			},
+		},
+		{
 			name: "extraction response wrapped in a markdown code fence",
 			respond: extractionResponder("```json\n" +
 				strings.Replace(validExtractionJSON, `"onsite"`, `"remote"`, 1) + "\n```"),

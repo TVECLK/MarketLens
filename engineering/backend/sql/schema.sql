@@ -243,6 +243,14 @@ EXCEPTION
 END
 $$;
 
+DO $$
+BEGIN
+    CREATE TYPE job_scope_enum AS ENUM ('local', 'foreign');
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END
+$$;
+
 CREATE TABLE IF NOT EXISTS job_post (
     id              BIGSERIAL PRIMARY KEY,
     employer_id     BIGINT REFERENCES employer(id),
@@ -279,12 +287,12 @@ CREATE TABLE IF NOT EXISTS meta_data (
     gender_id               INT    REFERENCES gender(id)               ON DELETE SET NULL,
     vocational_education_id INT    REFERENCES vocational_education(id) ON DELETE SET NULL,
     employment_sector_id    INT    REFERENCES employment_sector(id)    ON DELETE SET NULL,
-
+    job_scope               job_scope_enum NOT NULL,
+    country                 VARCHAR(100) NOT NULL,
     posted_at               TIMESTAMPTZ NOT NULL,
     end_date                TIMESTAMPTZ,
     minhash_signature       INTEGER[],
     confidence_score        DECIMAL(5,4) NOT NULL,
-
     created_at              TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     updated_at              TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
