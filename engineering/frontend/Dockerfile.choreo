@@ -1,0 +1,48 @@
+# ============================================
+# Stage 1: Install dependencies
+# ============================================
+FROM node:20-alpine AS dependencies
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+# ============================================
+# Stage 2: Build Next.js in standalone mode
+# ============================================
+FROM node:20-alpine AS builder
+
+WORKDIR /app
+
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY . .
+
+# Do not set NEXT_PUBLIC_THUNDERID_* here: values present at build time are
+# baked in and override the runtime configs set in Choreo.
+RUN npm run build
+
+# ============================================
+# Stage 3: Run the application
+# ============================================
+FROM node:20-alpine AS runner
+
+# Choreo requires the container to run as a non-root user with a UID
+# between 10000 and 20000, set as a number in the USER instruction.
+RUN addgroup -g 10014 -S choreo \
+    && adduser -u 10014 -S choreouser -G choreo
+
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV PORT=3000
+ENV HOSTNAME="0.0.0.0"
+
+COPY --from=builder --chown=10014:10014 /app/.next/standalone ./
+COPY --from=builder --chown=10014:10014 /app/.next/static ./.next/static
+COPY --from=builder --chown=10014:10014 /app/public ./public
+
+USER 10014
+
+EXPOSE 3000
+CMD ["node", "server.js"]
