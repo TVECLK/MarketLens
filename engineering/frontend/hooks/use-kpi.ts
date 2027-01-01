@@ -23,6 +23,7 @@ import { ENV } from "@/config/env";
 import { getApiErrorMessage } from "@/lib/errors";
 import { OCCUPATION_QUERY_KEYS, INDUSTRY_QUERY_KEYS } from "@/lib/kpi-config";
 import { invalidateAfterKpiChange, relatedListKeys } from "@/lib/query-invalidation";
+import { useRefreshOccupationSuggestions } from "@/hooks/use-occupation-suggestions";
 
 const BASE = ENV.NEXT_PUBLIC_API_BASE_URL;
 
@@ -41,7 +42,12 @@ function useListQuery<TResponse>(key: string, endpoint: string) {
   });
 }
 
-function useCreateMutation<TPayload, TResult>(key: string, endpoint: string) {
+function useCreateMutation<TPayload, TResult>(
+  key: string,
+  endpoint: string,
+  /** Runs after the request finishes, successfully or not, even if the component that started it has unmounted. */
+  onSettled?: () => void,
+) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (payload: TPayload) => {
@@ -57,6 +63,7 @@ function useCreateMutation<TPayload, TResult>(key: string, endpoint: string) {
       return data as TResult;
     },
     onSuccess: () => invalidateAfterKpiChange(queryClient, relatedListKeys(key)),
+    onSettled,
   });
 }
 
@@ -331,7 +338,15 @@ export function useDeleteUnitGroup() {
 const OCCUPATIONGROUPS_URL = `${BASE}/occupation/occupation-groups`;
 
 export function useCreateOccupationGroup() {
-  return useCreateMutation<OccupationGroupPayload, OccupationGroup>("occupation-groups", OCCUPATIONGROUPS_URL);
+  // A group added from a suggestion consumes it on the server, and a failed add may mean another admin
+  // already handled it. Refreshing here, not in the dialog, keeps the list right if the dialog is closed
+  // while the request is pending: React Query skips per-call callbacks of an unmounted component.
+  const refreshSuggestions = useRefreshOccupationSuggestions();
+  return useCreateMutation<OccupationGroupPayload, OccupationGroup>(
+    "occupation-groups",
+    OCCUPATIONGROUPS_URL,
+    refreshSuggestions,
+  );
 }
 
 export function useUpdateOccupationGroup() {

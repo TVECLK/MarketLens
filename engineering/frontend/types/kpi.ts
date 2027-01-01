@@ -181,6 +181,21 @@ export interface OccupationGroupPayload {
   name: string;
   code: string;
   unit_group_id: number;
+  /** Adding the role from a suggestion: the backend deletes that suggestion in the same transaction. */
+  suggestion_id?: number;
+}
+
+/** A job role seen in crawled ads that has no occupation group yet. */
+export interface OccupationSuggestion {
+  id: number;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OccupationSuggestionListResponse {
+  count: number;
+  suggestions: OccupationSuggestion[];
 }
 
 

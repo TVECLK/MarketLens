@@ -2,6 +2,7 @@
 import { useThunderID } from "@thunderid/nextjs";
 import Sidebar from "./Sidebar";
 import SessionWatcher from "./SessionWatcher";
+import OccupationSuggestionPopup from "./OccupationSuggestionPopup";
 import type { PageAccess } from "@/lib/scopes";
 
 export default function AppShell({
@@ -24,6 +25,8 @@ export default function AppShell({
     <div className="flex min-h-screen">
       {/* Notices a sign-out done in another tab when this one is used again. */}
       {isSignedIn && <SessionWatcher />}
+      {/* Tells KPI admins that crawled ads mention job roles the occupation classification lacks. */}
+      {isSignedIn && pageAccess.kpis && <OccupationSuggestionPopup />}
       {showSidebar && <Sidebar pageAccess={pageAccess} />}
       <main
         id="main-content"

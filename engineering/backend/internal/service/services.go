@@ -26,6 +26,8 @@ type Services struct {
 	UnitGroups       *CRUDService[models.UnitGroup]
 	OccupationGroups *CRUDService[models.OccupationGroup]
 
+	OccupationSuggestions *OccupationSuggestionService
+
 	IndustrySectors    *CRUDService[models.IndustrySector]
 	IndustryDivisions  *CRUDService[models.IndustryDivision]
 	IndustryGroups     *CRUDService[models.IndustryGroup]
@@ -34,6 +36,8 @@ type Services struct {
 }
 
 func NewServices(store *repositories.Store) *Services {
+	occupationGroups := NewOccupationGroupService(store)
+
 	return &Services{
 		Analytics:   NewAnalyticsService(store),
 		JobPosts:    NewJobPostService(store),
@@ -53,7 +57,9 @@ func NewServices(store *repositories.Store) *Services {
 		SubMajorGroups:   NewSubMajorGroupService(store),
 		MinorGroups:      NewMinorGroupService(store),
 		UnitGroups:       NewUnitGroupService(store),
-		OccupationGroups: NewOccupationGroupService(store),
+		OccupationGroups: occupationGroups,
+
+		OccupationSuggestions: NewOccupationSuggestionService(store, occupationGroups),
 
 		IndustrySectors:    NewIndustrySectorService(store),
 		IndustryDivisions:  NewIndustryDivisionService(store),

@@ -11,6 +11,11 @@ import (
 // re-exported, so handlers can match it without importing repositories.
 var ErrRunNotRunning = repositories.ErrRunNotRunning
 
+// ErrDuplicateOccupationGroup marks an occupation group whose name already
+// exists under the same unit group. Handlers map it to 409 Conflict. It is
+// the repository's error re-exported, like ErrRunNotRunning.
+var ErrDuplicateOccupationGroup = repositories.ErrDuplicateOccupationGroup
+
 // ErrValidation marks a request as rejected by a business rule (a required
 // field was empty, a referenced parent id doesn't exist, ...) rather than
 // failing because of the database. Handlers map it to 400 Bad Request

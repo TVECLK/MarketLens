@@ -143,6 +143,9 @@ func RegisterRoutes(r *gin.Engine, h *Handler, verifier *auth.Verifier) {
 			Update: h.UpdateOccupationGroupHandler, Delete: h.DeleteOccupationGroupHandler,
 		})
 
+		v1.GET("/occupation/suggestions", auth.AuthRequired(verifier), auth.RequireScope("occupation-suggestions:read"), h.GetOccupationSuggestionsHandler)
+		v1.DELETE("/occupation/suggestions/:id", auth.AuthRequired(verifier), auth.RequireScope("occupation-suggestions:delete"), h.RejectOccupationSuggestionHandler)
+
 		// Industry hierarchy
 		registerCRUD(v1, "/industry-sectors", "industry-sectors", verifier, crudHandlers{
 			Create: h.CreateIndustrySectorHandler, List: h.GetAllIndustrySectorsHandler, Get: h.GetIndustrySectorByIDHandler,

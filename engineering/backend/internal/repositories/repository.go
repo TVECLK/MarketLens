@@ -61,6 +61,10 @@ func wrapSaveErr(err error, msg string) error {
 	return fmt.Errorf("%w: %s: %v", ErrPermanentSaveFailure, msg, err)
 }
 
+// ErrDuplicateOccupationGroup marks an attempt to add an occupation group
+// whose name already exists under the same unit group.
+var ErrDuplicateOccupationGroup = errors.New("occupation group already exists under this unit group")
+
 type Store struct {
 	db *gorm.DB
 }
